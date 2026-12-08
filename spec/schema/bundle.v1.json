@@ -4,7 +4,7 @@
   "title": "AUL Verification Bundle v1",
   "description": "JSON Schema for the verification bundle format defined in spec/v1.md. Normative for structural validation.",
   "type": "object",
-  "required": ["bundle_schema_version", "status", "event_hash"],
+  "required": ["bundle_schema_version", "status", "event_hash", "server_signature", "signing_key_id"],
   "additionalProperties": false,
   "properties": {
     "bundle_schema_version": {
@@ -27,17 +27,17 @@
       "type": "object"
     },
     "server_signature": {
-      "description": "Ed25519 signature over the hex-decoded event_hash bytes, 128-char lowercase hex.",
+      "description": "Ed25519 signature over the hex-decoded event_hash bytes, 128-char lowercase hex. Required on every bundle, Tier 1 included: it is what ties the bundle to the issuer.",
       "type": "string",
       "pattern": "^[0-9a-f]{128}$"
     },
     "signing_key_id": {
-      "description": "Fingerprint of the key in signing_keys that was used to produce server_signature. 16-char base64url.",
+      "description": "Id of the ledger signing key that produced server_signature: base64url(SHA-256(raw public key))[:16]. Selects a key from the VERIFIER's trusted set, not from signing_keys.",
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{16}$"
     },
     "signing_keys": {
-      "description": "Array of candidate signing keys; verifier selects by fingerprint === signing_key_id.",
+      "description": "Optional and informational: the issuer's published signing keys at issuance. Untrusted — a verifier MUST NOT use these as key material (spec § 4.3).",
       "type": "array",
       "items": {
         "$ref": "#/$defs/signingKey"
@@ -62,13 +62,6 @@
     }
   },
   "allOf": [
-    {
-      "description": "If event is present, Tier 2 signing fields must also be present.",
-      "if": { "required": ["event"] },
-      "then": {
-        "required": ["server_signature", "signing_key_id", "signing_keys"]
-      }
-    },
     {
       "description": "Confirmed/partial bundles must include merkle_proof and anchors.",
       "if": {

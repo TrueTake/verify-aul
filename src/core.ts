@@ -8,23 +8,38 @@
  *   import { verifyBundle } from '@truetake/verify-aul';
  *   const result = await verifyBundle(bundle, { solanaRpcUrl: '...' });
  *
- * Tier 1 bundles (no `event` field) passively skip the canonical-recompute
- * and Ed25519-signature checks — the verifier iterates only the checks
- * applicable to the bundle shape. There are no explicit skip toggles.
+ * What a `pass` verdict means: TrueTake issued this event — its hash was
+ * signed by a ledger signing key this verifier trusts (pinned in
+ * `trust-anchors/signing-keys.ts`, or supplied explicitly by the caller),
+ * while that key was valid — and the hash is included in a Merkle root that
+ * every anchor in the bundle attests to.
+ *
+ * Tier 1 bundles (no `event` field) skip only the canonical-recompute check.
+ * The Ed25519 signature check is mandatory for every bundle: it is the one
+ * check that ties a bundle to TrueTake, so no verdict other than `fail` is
+ * reachable without it (enforced again where the verdict is formed).
  *
  * Trust anchor pinning:
  *   At first call, each bundled PEM cert is parsed, its SubjectKeyIdentifier
  *   extracted, and its SHA-256 compared to TRUST_ANCHOR_FINGERPRINTS. A
  *   mismatch throws immediately — defense against supply-chain substitution.
+ *   Pinned signing keys get the same treatment: each key id is re-derived
+ *   from its key bytes and a mismatch throws.
  */
 
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 
 import { canonicalize } from './canonicalize.js';
-import { verifyEd25519Signature } from './ed25519.js';
+import { decodeEd25519PublicKey, verifyEd25519Signature } from './ed25519.js';
 import { verifyMerkleInclusion } from './merkle.js';
+import {
+  checkSigningKeyValidity,
+  resolveTrustedSigningKeys,
+  type TrustedSigningKey,
+} from './signing-keys.js';
 import { resolveSolanaRpcUrl, verifySolanaMemo } from './solana.js';
+import { SOLANA_ANCHOR_WALLETS } from './trust-anchors/solana-wallets.js';
 import { extractSkiBytes, parsePemCert, verifyTsaToken } from './tsa.js';
 import { TRUST_ANCHOR_FINGERPRINTS } from './trust-anchors/fingerprints.js';
 
@@ -88,36 +103,44 @@ Ut5G21JE4cNK6NNucS+fzg1JPX0+3VhsYZjj7D5uljRvQXrJ8iHgr/M6j2oLHvTA
 I2MLdq2qjZFDOCXsxBxJpbmLGBx9ow6ZerlUxzws2AWv2pk=
 -----END CERTIFICATE-----`;
 
-// DigiCert SHA2 Assured ID Timestamping CA — fetched 2026-04-15
+// DigiCert Trusted G4 TimeStamping RSA4096 SHA256 2025 CA1 — fetched 2026-12-08
 const DIGICERT_PEM = `-----BEGIN CERTIFICATE-----
-MIIFMTCCBBmgAwIBAgIQCqEl1tYyG35B5AXaNpfCFTANBgkqhkiG9w0BAQsFADBl
+MIIGtDCCBJygAwIBAgIQDcesVwX/IZkuQEMiDDpJhjANBgkqhkiG9w0BAQsFADBi
 MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
-d3cuZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVkIElEIFJv
-b3QgQ0EwHhcNMTYwMTA3MTIwMDAwWhcNMzEwMTA3MTIwMDAwWjByMQswCQYDVQQG
-EwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNl
-cnQuY29tMTEwLwYDVQQDEyhEaWdpQ2VydCBTSEEyIEFzc3VyZWQgSUQgVGltZXN0
-YW1waW5nIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvdAy7kvN
-j3/dqbqCmcU5VChXtiNKxA4HRTNREH3Q+X1NaH7ntqD0jbOI5Je/YyGQmL8TvFfT
-w+F+CNZqFAA49y4eO+7MpvYyWf5fZT/gm+vjRkcGGlV+Cyd+wKL1oODeIj8O/36V
-+/OjuiI+GKwR5PCZA207hXwJ0+5dyJoLVOOoCXFr4M8iEA91z3FyTgqt30A6XLdR
-4aF5FMZNJCMwXbzsPGBqrC8HzP3w6kfZiFBe/WZuVmEnKYmEUeaC50ZQ/ZQqLKfk
-dT66mA+Ef58xFNat1fJky3seBdCEGXIX8RcG7z3N1k3vBkL9olMqT4UdxB08r8/a
-rBD13ays6Vb/kwIDAQABo4IBzjCCAcowHQYDVR0OBBYEFPS24SAd/imu0uRhpbKi
-JbLIFzVuMB8GA1UdIwQYMBaAFEXroq/0ksuCMS1Ri6enIZ3zbcgPMBIGA1UdEwEB
-/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgGGMBMGA1UdJQQMMAoGCCsGAQUFBwMI
-MHkGCCsGAQUFBwEBBG0wazAkBggrBgEFBQcwAYYYaHR0cDovL29jc3AuZGlnaWNl
-cnQuY29tMEMGCCsGAQUFBzAChjdodHRwOi8vY2FjZXJ0cy5kaWdpY2VydC5jb20v
-RGlnaUNlcnRBc3N1cmVkSURSb290Q0EuY3J0MIGBBgNVHR8EejB4MDqgOKA2hjRo
-dHRwOi8vY3JsNC5kaWdpY2VydC5jb20vRGlnaUNlcnRBc3N1cmVkSURSb290Q0Eu
-Y3JsMDqgOKA2hjRodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRBc3N1
-cmVkSURSb290Q0EuY3JsMFAGA1UdIARJMEcwOAYKYIZIAYb9bAACBDAqMCgGCCsG
-AQUFBwIBFhxodHRwczovL3d3dy5kaWdpY2VydC5jb20vQ1BTMAsGCWCGSAGG/WwH
-ATANBgkqhkiG9w0BAQsFAAOCAQEAcZUS6VGHVmnN793afKpjerN4zwY3QITvS4S/
-ys8DAv3Fp8MOIEIsr3fzKx8MIVoqtwU0HWqumfgnoma/Capg33akOpMP+LLR2HwZ
-YuhegiUexLoceywh4tZbLBQ1QwRostt1AuByx5jWPGTlH0gQGF+JOGFNYkYkh2OM
-kVIsrymJ5Xgf1gsUpYDXEkdws3XVk4WTfraSZ/tTYYmo9WuWwPRYaQ18yAGxuSh1
-t5ljhSKMYcp5lH5Z/IwP42+1ASa2bKXuh1Eh5Fhgm7oMLSttosR+u8QlK0cCCHxJ
-rhO24XxCQijGGFbPQTS2Zl22dHv1VjMiLyI2skuiSpXY9aaOUg==
+d3cuZGlnaWNlcnQuY29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3Qg
+RzQwHhcNMjUwNTA3MDAwMDAwWhcNMzgwMTE0MjM1OTU5WjBpMQswCQYDVQQGEwJV
+UzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0IFRy
+dXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0ExMIIC
+IjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAtHgx0wqYQXK+PEbAHKx126NG
+aHS0URedTa2NDZS1mZaDLFTtQ2oRjzUXMmxCqvkbsDpz4aH+qbxeLho8I6jY3xL1
+IusLopuW2qftJYJaDNs1+JH7Z+QdSKWM06qchUP+AbdJgMQB3h2DZ0Mal5kYp77j
+YMVQXSZH++0trj6Ao+xh/AS7sQRuQL37QXbDhAktVJMQbzIBHYJBYgzWIjk8eDrY
+hXDEpKk7RdoX0M980EpLtlrNyHw0Xm+nt5pnYJU3Gmq6bNMI1I7Gb5IBZK4ivbVC
+iZv7PNBYqHEpNVWC2ZQ8BbfnFRQVESYOszFI2Wv82wnJRfN20VRS3hpLgIR4hjzL
+0hpoYGk81coWJ+KdPvMvaB0WkE/2qHxJ0ucS638ZxqU14lDnki7CcoKCz6eum5A1
+9WZQHkqUJfdkDjHkccpL6uoG8pbF0LJAQQZxst7VvwDDjAmSFTUms+wV/FbWBqi7
+fTJnjq3hj0XbQcd8hjj/q8d6ylgxCZSKi17yVp2NL+cnT6Toy+rN+nM8M7LnLqCr
+O2JP3oW//1sfuZDKiDEb1AQ8es9Xr/u6bDTnYCTKIsDq1BtmXUqEG1NqzJKS4kOm
+xkYp2WyODi7vQTCBZtVFJfVZ3j7OgWmnhFr4yUozZtqgPrHRVHhGNKlYzyjlroPx
+ul+bgIspzOwbtmsgY1MCAwEAAaOCAV0wggFZMBIGA1UdEwEB/wQIMAYBAf8CAQAw
+HQYDVR0OBBYEFO9vU0rp5AZ8esrikFb2L9RJ7MtOMB8GA1UdIwQYMBaAFOzX44LS
+cV1kTN8uZz/nupiuHA9PMA4GA1UdDwEB/wQEAwIBhjATBgNVHSUEDDAKBggrBgEF
+BQcDCDB3BggrBgEFBQcBAQRrMGkwJAYIKwYBBQUHMAGGGGh0dHA6Ly9vY3NwLmRp
+Z2ljZXJ0LmNvbTBBBggrBgEFBQcwAoY1aHR0cDovL2NhY2VydHMuZGlnaWNlcnQu
+Y29tL0RpZ2lDZXJ0VHJ1c3RlZFJvb3RHNC5jcnQwQwYDVR0fBDwwOjA4oDagNIYy
+aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0VHJ1c3RlZFJvb3RHNC5j
+cmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcBMA0GCSqGSIb3DQEB
+CwUAA4ICAQAXzvsWgBz+Bz0RdnEwvb4LyLU0pn/N0IfFiBowf0/Dm1wGc/Do7oVM
+Y2mhXZXjDNJQa8j00DNqhCT3t+s8G0iP5kvN2n7Jd2E4/iEIUBO41P5F448rSYJ5
+9Ib61eoalhnd6ywFLerycvZTAz40y8S4F3/a+Z1jEMK/DMm/axFSgoR8n6c3nuZB
+9BfBwAQYK9FHaoq2e26MHvVY9gCDA/JYsq7pGdogP8HRtrYfctSLANEBfHU16r3J
+05qX3kId+ZOczgj5kjatVB+NdADVZKON/gnZruMvNYY2o1f4MXRJDMdTSlOLh0HC
+n2cQLwQCqjFbqrXuvTPSegOOzr4EWj7PtspIHBldNE2K9i697cvaiIo2p61Ed2p8
+xMJb82Yosn0z4y25xUbI7GIN/TpVfHIqQ6Ku/qjTY6hc3hsXMrS+U0yy+GWqAXam
+4ToWd2UQ1KYT70kZjE4YtL8Pbzg0c1ugMZyZZd/BdHLiRu7hAWE6bTEm4XYRkA6T
+l4KSFLFk43esaUeqGkH/wyW4N7OigizwJWeukcyIPbAvjSabnf7+Pu0VrFgoiovR
+Diyx3zEdmcif/sYQsfch28bZeUz2rtY/9TCA6TD8dC3JE3rYkrhLULy7Dc90G6e8
+BlqmyIjlgp2+VqsS9/wQD7yFylIz0scmbKvFoW2jNrbM1pD2T7m3XA==
 -----END CERTIFICATE-----`;
 
 // ---------------------------------------------------------------------------
@@ -295,6 +318,10 @@ async function _verifyBundleInternal(
   const bundledAnchorDers = initTrustAnchors(options?.trustAnchorFingerprints);
   const allTrustAnchors: Uint8Array[] = [...bundledAnchorDers, ...(options?.trustAnchors ?? [])];
 
+  // Trusted ledger signing keys: pinned, plus any the caller supplied.
+  // Throws on a pin mismatch or a malformed caller-supplied key.
+  const trustedSigningKeys = resolveTrustedSigningKeys(options?.signingKeys);
+
   // Helper to record a check result
   function pass(check: string, details?: string): void {
     checks.push({ check, status: 'pass', details });
@@ -339,36 +366,14 @@ async function _verifyBundleInternal(
   }
 
   // -------------------------------------------------------------------------
-  // Check 3 (Tier 2 only): Ed25519 server signature
-  // Present when bundle has server_signature + signing_keys
+  // Check 3 (every bundle): Ed25519 server signature against a trusted key
+  //
+  // Mandatory. A bundle with no signature, or one signed by a key this
+  // verifier does not trust, fails — whatever else it contains.
   // -------------------------------------------------------------------------
-  if (bundle.server_signature !== undefined && bundle.signing_keys !== undefined) {
-    const keyEntry = bundle.signing_keys.find((k) => k.fingerprint === bundle.signing_key_id);
-    if (!keyEntry) {
-      fail(
-        'server_signature',
-        `signing key ${bundle.signing_key_id ?? '(none)'} not found in bundle.signing_keys`,
-      );
-    } else {
-      // The server signs raw event hash bytes:
-      //   kmsSigner.sign(Buffer.from(eventHash, 'hex'))
-      const messageBytes = hexToBytes(bundle.event_hash);
-      try {
-        const valid = await verifyEd25519Signature(
-          bundle.server_signature,
-          messageBytes,
-          keyEntry.public_key_base64url,
-        );
-        if (valid) {
-          pass('server_signature');
-        } else {
-          fail('server_signature', 'Ed25519 signature verification failed');
-        }
-      } catch (err) {
-        fail('server_signature', `error: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-  }
+  const signature = await verifyServerSignature(bundle, trustedSigningKeys);
+  checks.push(signature.check);
+  const signingKey = signature.key;
 
   // -------------------------------------------------------------------------
   // Checks 4+: Merkle + anchor verification
@@ -380,6 +385,9 @@ async function _verifyBundleInternal(
     // verdict must be 'fail'. Otherwise report 'partial' so the UI shows
     // "not fully verified" rather than "checks failed".
     if (bundle.status === 'pending') {
+      // No anchors means no trusted time: an active key passes, a retired
+      // key fails (see checkSigningKeyValidity).
+      if (signingKey) checks.push(checkSigningKeyValidity(signingKey, []));
       checks.push({
         check: 'anchoring',
         status: 'skip',
@@ -419,20 +427,38 @@ async function _verifyBundleInternal(
   // -------------------------------------------------------------------------
   // Check 5+: Per-anchor verification
   // -------------------------------------------------------------------------
-  if (bundle.anchors.length === 0) {
+  // genTime of every TSA token that verified against a pinned CA — the only
+  // trusted clock available for the signing-key validity check.
+  const verifiedTsaGenTimes: Date[] = [];
+
+  if (!Array.isArray(bundle.anchors) || bundle.anchors.length === 0) {
     fail('anchors', 'no anchors present in confirmed bundle');
   } else {
     const merkleRoot = bundle.merkle_proof.root;
+    // Who may have sent a Solana anchor depends on whose ledger this is. A
+    // bundle signed by a caller-supplied key belongs to a ledger the caller
+    // vouched for, anchoring from wallets only the caller can name. Anything
+    // else is held to the production wallets pinned in the package.
+    const solanaSenders = (cluster: string): ReadonlySet<string> | undefined =>
+      signingKey?.source === 'caller-supplied'
+        ? options?.solanaAnchorWallets && new Set(options.solanaAnchorWallets)
+        : new Set(Object.hasOwn(SOLANA_ANCHOR_WALLETS, cluster) ? SOLANA_ANCHOR_WALLETS[cluster] : []);
     const results = await Promise.all(
       bundle.anchors.map((anchor) =>
-        verifyAnchor(anchor, merkleRoot, allTrustAnchors, solanaRpcOverride),
+        verifyAnchor(anchor, merkleRoot, allTrustAnchors, solanaRpcOverride, solanaSenders),
       ),
     );
-    for (const { check, rpcUrlUsed: url } of results) {
+    for (const { check, rpcUrlUsed: url, tsaGenTime } of results) {
       checks.push(check);
       if (url !== undefined) rpcUrlUsed = url;
+      if (check.status === 'pass' && tsaGenTime !== undefined) verifiedTsaGenTimes.push(tsaGenTime);
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Signing-key validity: was the bundle anchored while its key was valid?
+  // -------------------------------------------------------------------------
+  if (signingKey) checks.push(checkSigningKeyValidity(signingKey, verifiedTsaGenTimes));
 
   // -------------------------------------------------------------------------
   // Compute final verdict
@@ -459,8 +485,12 @@ async function verifyAnchor(
   merkleRoot: string,
   trustAnchors: Uint8Array[],
   solanaRpcOverride: string | undefined,
-): Promise<{ check: Check; rpcUrlUsed?: string }> {
-  const checkName = `anchor:${anchor.type}`;
+  solanaSenders: (cluster: string) => ReadonlySet<string> | undefined,
+): Promise<{ check: Check; rpcUrlUsed?: string; tsaGenTime?: Date }> {
+  const checkName = `anchor:${String((anchor as { type?: unknown } | null)?.type)}`;
+  if (anchor === null || typeof anchor !== 'object') {
+    return { check: { check: checkName, status: 'fail', details: 'anchor is not an object' } };
+  }
 
   if (anchor.type === 'solana') {
     const plannedRpcUrl = resolveSolanaRpcUrl(anchor.cluster, solanaRpcOverride);
@@ -470,18 +500,27 @@ async function verifyAnchor(
         anchor.cluster,
         merkleRoot,
         solanaRpcOverride,
+        solanaSenders(String(anchor.cluster)),
       );
       return {
         check: result.verified
           ? {
               check: checkName,
               status: 'pass',
-              details: result.slot !== undefined ? `slot=${result.slot}` : undefined,
+              details:
+                [
+                  result.slot !== undefined ? `slot=${result.slot}` : null,
+                  result.feePayer !== undefined
+                    ? `payer=${result.feePayer} (${result.senderChecked ? 'trusted anchoring wallet' : 'sender not checked'})`
+                    : null,
+                ]
+                  .filter((part) => part !== null)
+                  .join(' ') || undefined,
             }
           : {
               check: checkName,
               status: 'fail',
-              details: 'solana anchor not found or memo content mismatch',
+              details: `solana anchor not verified: ${result.reason ?? 'unknown reason'}`,
             },
         rpcUrlUsed: result.rpcUrlUsed,
       };
@@ -513,6 +552,9 @@ async function verifyAnchor(
               status: 'fail',
               details: result.error ?? 'TSA token verification failed',
             },
+        // The CA-signed time from the token itself — never the bundle's
+        // `external_timestamp`, which is whatever the bundle author wrote.
+        tsaGenTime: result.verified ? result.genTime : undefined,
       };
     } catch (err) {
       return {
@@ -538,10 +580,125 @@ async function verifyAnchor(
 // Helpers
 // ---------------------------------------------------------------------------
 
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const HEX128_RE = /^[0-9a-f]{128}$/;
+
+/**
+ * Check 3. Verify `server_signature` over the raw `event_hash` bytes against
+ * a trusted signing key selected by `signing_key_id`.
+ *
+ * The key bytes come from the verifier's trusted set only. `bundle.signing_keys`
+ * is untrusted: if it carries an entry for the same key id, that entry must be
+ * byte-identical to the trusted key (a bundle that names a trusted key id but
+ * ships different key bytes is malformed or hostile), and it is otherwise
+ * ignored.
+ *
+ * Returns the trusted key on success so the caller can run the validity-window
+ * check; `key` is undefined on any failure.
+ */
+async function verifyServerSignature(
+  bundle: VerificationBundle,
+  trustedKeys: Map<string, TrustedSigningKey>,
+): Promise<{ check: Check; key?: TrustedSigningKey }> {
+  const failed = (details: string): { check: Check } => ({
+    check: { check: 'server_signature', status: 'fail', details },
+  });
+
+  if (bundle.server_signature === undefined || bundle.signing_key_id === undefined) {
+    return failed(
+      'bundle is not signed: server_signature and signing_key_id are required on every bundle',
+    );
+  }
+  if (typeof bundle.server_signature !== 'string' || !HEX128_RE.test(bundle.server_signature)) {
+    return failed('server_signature is not a 128-char lowercase hex string');
+  }
+  if (typeof bundle.signing_key_id !== 'string') {
+    return failed('signing_key_id is not a string');
+  }
+  if (typeof bundle.event_hash !== 'string' || !HEX64_RE.test(bundle.event_hash)) {
+    return failed('event_hash is not a 64-char lowercase hex string');
+  }
+
+  const key = trustedKeys.get(bundle.signing_key_id);
+  if (!key) {
+    return failed(
+      `signing key ${bundle.signing_key_id} is not a trusted TrueTake ledger signing key ` +
+        '(keys embedded in the bundle are not trusted; if TrueTake has rotated its key, ' +
+        'a newer @truetake/verify-aul release is required)',
+    );
+  }
+
+  if (bundle.signing_keys !== undefined) {
+    if (!Array.isArray(bundle.signing_keys)) {
+      return failed('signing_keys is not an array');
+    }
+    for (const entry of bundle.signing_keys) {
+      if (entry?.fingerprint !== key.keyId) continue;
+      let embedded: Uint8Array;
+      try {
+        embedded = decodeEd25519PublicKey(entry.public_key_base64url);
+      } catch {
+        return failed(`bundle.signing_keys entry for ${key.keyId} is not a valid Ed25519 key`);
+      }
+      if (!bytesEqual(embedded, key.publicKey)) {
+        return failed(
+          `bundle.signing_keys entry for ${key.keyId} does not match the trusted key with that id`,
+        );
+      }
+    }
+  }
+
+  try {
+    // The server signs the raw event hash bytes:
+    //   kmsSigner.sign(Buffer.from(eventHash, 'hex'))
+    const valid = await verifyEd25519Signature(
+      bundle.server_signature,
+      hexToBytes(bundle.event_hash),
+      key.publicKey,
+    );
+    if (!valid) return failed('Ed25519 signature verification failed');
+  } catch (err) {
+    return failed(`error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  return {
+    check: { check: 'server_signature', status: 'pass', details: `key=${key.keyId} (${key.source})` },
+    key,
+  };
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
+}
+
+/**
+ * Form the result. Enforces the pass invariant at the one place a verdict is
+ * produced: no verdict other than `fail` without a passing `server_signature`
+ * record and no failing check. Every return path goes through here, so a
+ * future refactor of the check sequence cannot silently drop the signature
+ * requirement.
+ */
 function buildResult(
   verdict: VerificationResult['verdict'],
   checks: Check[],
   rpcUrl: string,
 ): VerificationResult {
+  if (verdict !== 'fail') {
+    const signed = checks.some((c) => c.check === 'server_signature' && c.status === 'pass');
+    const anyFailure = checks.some((c) => c.status === 'fail');
+    if (!signed || anyFailure) {
+      if (!signed && !checks.some((c) => c.check === 'server_signature')) {
+        checks.push({
+          check: 'server_signature',
+          status: 'fail',
+          details: 'no verified server signature',
+        });
+      }
+      verdict = 'fail';
+    }
+  }
   return { verdict, checks, rpc_endpoint_used: rpcUrl };
 }

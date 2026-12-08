@@ -10,9 +10,10 @@
 
 - `bundle_schema_version` → `pass`
 - `canonical_recompute` → `fail` (hash mismatch)
-- `server_signature` → `fail` (attempt is made but the placeholder Ed25519 signature doesn't verify either — both failures are surfaced in the result.)
+- `server_signature` → `pass` (the fixtures active key signed the declared `event_hash`; the signature is over the hash, so it cannot notice that the shipped `event` no longer matches it — that is Check 2's job)
+- `signing_key_validity` → `pass` (active key, no TSA timestamp to compare)
 - No Merkle/anchor checks because `status: "pending"` has no proof / anchors.
 
 **Verdict:** `fail` (because any check fail → fail, even on a pending bundle).
 
-**Note:** the bundle's `server_signature` and `signing_keys[0].public_key_base64url` are zero-byte placeholders. They exist to satisfy the JSON Schema's `if event then server_signature+signing_*` requirement. A conformant verifier would attempt Ed25519 verification, fail, and record it as a second failure — this vector intentionally exercises both Check 2 and Check 3 failing in the same bundle.
+**Note:** `canonical_recompute` is the only failing check. The bundle is validly signed by the fixtures active key so that the vector isolates Check 2: a valid signature over `event_hash` says nothing about an `event` that does not hash to it. (With no fixtures keys supplied, `server_signature` fails as well.)

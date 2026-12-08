@@ -7,13 +7,21 @@
  * the verifier and the spec is caught here as a test failure, not as silent
  * drift.
  *
- * All eight reference vectors verify end-to-end against the production
- * trust anchors pinned in `src/trust-anchors/`. Pass / partial vectors
- * contain real FreeTSA + DigiCert TimeStampTokens (minted by
- * `spec/generate-fixtures.ts`, which contacts both TSAs at generation
- * time). The mismatch vector's token is signed by a local fixtures CA
- * whose cert is not in any pinned trust set, so CMS signature verification
- * fails deterministically and the verdict is `fail`.
+ * Every bundle vector is signed by a fixtures signing key
+ * (`spec/fixtures-trust-anchors/signing-keys.ts`), which the production
+ * verifier does not trust. The vectors are therefore run twice:
+ *
+ *   1. with the fixtures keys supplied via `signingKeys` — each vector must
+ *      produce its documented verdict AND, for a fail vector, fail on exactly
+ *      the check it documents;
+ *   2. with no options at all — every vector must fail on `server_signature`,
+ *      because nothing signed by a fixtures key is evidence of anything.
+ *
+ * TSA tokens in the pass / partial vectors are real FreeTSA + DigiCert
+ * TimeStampTokens and verify against the production trust anchors pinned in
+ * `src/trust-anchors/`. The mismatch vector's token is well-formed but
+ * signed by a local fixtures CA that is in no trust set, so certificate-chain
+ * validation fails and the verdict is `fail`.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -25,6 +33,7 @@ import { hexToBytes } from '@noble/hashes/utils.js';
 import { verifyBundle } from './core.js';
 import { computeLeafHash, verifyFieldProof } from './field-commitment.js';
 import type { MerkleSibling, VerificationBundle } from './types.js';
+import { FIXTURES_SIGNING_KEYS } from '../spec/fixtures-trust-anchors/signing-keys.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const VECTORS_DIR = resolve(__dirname, '..', 'spec', 'test-vectors');
@@ -32,17 +41,55 @@ const VECTORS_DIR = resolve(__dirname, '..', 'spec', 'test-vectors');
 interface Vector {
   filename: string;
   expectedVerdict: 'pass' | 'partial' | 'fail';
+  /** For fail vectors: the only check(s) allowed to have status `fail`. */
+  failingChecks?: string[];
 }
 
 const VECTORS: Vector[] = [
-  { filename: 'fail-unsupported-version.json', expectedVerdict: 'fail' },
-  { filename: 'fail-tampered-event.json', expectedVerdict: 'fail' },
-  { filename: 'fail-bad-merkle.json', expectedVerdict: 'fail' },
-  { filename: 'fail-bad-anchor.json', expectedVerdict: 'fail' },
+  {
+    filename: 'fail-unsupported-version.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['bundle_schema_version'],
+  },
+  {
+    filename: 'fail-tampered-event.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['canonical_recompute'],
+  },
+  // An all-zero root fails inclusion, and the bundle carries no anchors.
+  {
+    filename: 'fail-bad-merkle.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['merkle_inclusion', 'anchors'],
+  },
+  {
+    filename: 'fail-bad-anchor.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['anchor:tsa_freetsa'],
+  },
   { filename: 'tier1-pass.json', expectedVerdict: 'pass' },
   { filename: 'tier2-pass.json', expectedVerdict: 'pass' },
   { filename: 'partial-missing-anchor.json', expectedVerdict: 'partial' },
-  { filename: 'fail-trust-anchor-mismatch.json', expectedVerdict: 'fail' },
+  {
+    filename: 'fail-trust-anchor-mismatch.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['anchor:tsa_freetsa'],
+  },
+  {
+    filename: 'fail-missing-signature.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['server_signature'],
+  },
+  {
+    filename: 'fail-untrusted-signing-key.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['server_signature'],
+  },
+  {
+    filename: 'fail-retired-signing-key.json',
+    expectedVerdict: 'fail',
+    failingChecks: ['signing_key_validity'],
+  },
 ];
 
 async function loadVector(filename: string): Promise<VerificationBundle> {
@@ -55,8 +102,39 @@ describe('spec vectors', () => {
   for (const vector of VECTORS) {
     it(`${vector.filename} → verdict ${vector.expectedVerdict}`, async () => {
       const bundle = await loadVector(vector.filename);
-      const result = await verifyBundle(bundle);
+      const result = await verifyBundle(bundle, { signingKeys: FIXTURES_SIGNING_KEYS });
       expect(result.verdict).toBe(vector.expectedVerdict);
+
+      const failed = result.checks.filter((c) => c.status === 'fail').map((c) => c.check);
+      expect(failed.sort()).toEqual([...(vector.failingChecks ?? [])].sort());
+      if (vector.expectedVerdict !== 'fail') {
+        expect(result.checks).toContainEqual(
+          expect.objectContaining({ check: 'server_signature', status: 'pass' }),
+        );
+      }
+    });
+  }
+
+  it('fail-trust-anchor-mismatch fails on certificate-chain validation, not on parsing', async () => {
+    const bundle = await loadVector('fail-trust-anchor-mismatch.json');
+    const result = await verifyBundle(bundle, { signingKeys: FIXTURES_SIGNING_KEYS });
+    const anchor = result.checks.find((c) => c.check === 'anchor:tsa_freetsa');
+    expect(anchor?.status).toBe('fail');
+    expect(anchor?.details).toMatch(/certificate/i);
+    expect(anchor?.details).not.toMatch(/ASN\.1|parsing/i);
+  });
+});
+
+describe('spec vectors under the production trust set (no fixtures keys)', () => {
+  // The fixtures signing keys are not pinned. Whatever else a vector gets
+  // right, the production verifier must refuse it for its signature.
+  for (const vector of VECTORS.filter((v) => v.filename !== 'fail-unsupported-version.json')) {
+    it(`${vector.filename} → fail on server_signature`, async () => {
+      const result = await verifyBundle(await loadVector(vector.filename));
+      expect(result.verdict).toBe('fail');
+      expect(result.checks).toContainEqual(
+        expect.objectContaining({ check: 'server_signature', status: 'fail' }),
+      );
     });
   }
 });

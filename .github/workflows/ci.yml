@@ -105,13 +105,15 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run check:schema-vectors
-      # Determinism gate: the offline phase must produce byte-identical
-      # field-commitment vectors on every run. Network phase is excluded
-      # (TSA minting + fresh fixtures CA keys are non-deterministic).
-      - name: Regenerate offline field-commitment vectors
+      # Determinism gate: the offline + signing phases must reproduce every
+      # committed vector byte-for-byte — the field-commitment vectors, and
+      # the fixtures-key signatures on every bundle vector (Ed25519 is
+      # deterministic). The fixtures-CA and TSA phases are excluded (fresh
+      # CA keys + TSA minting are non-deterministic).
+      - name: Regenerate offline vectors and fixtures-key signatures
         run: npm run fixtures:generate:offline
-      - name: Verify no diff in field-commitment vectors
-        run: git diff --exit-code spec/test-vectors/field-commitment-*.json
+      - name: Verify no diff in test vectors
+        run: git diff --exit-code spec/test-vectors/
 
   web-build:
     name: Web UI (esbuild)

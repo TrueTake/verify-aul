@@ -2,7 +2,7 @@
 /**
  * Trust-anchor sync + fingerprint check.
  *
- * Runs two independent assertions:
+ * Runs four independent assertions:
  *
  *   1. **Inline-file sync** — the PEM template literals in `src/core.ts`
  *      (`FREETSA_PEM`, `DIGICERT_PEM`) must match `src/trust-anchors/*.pem`
@@ -13,6 +13,15 @@
  *      SubjectKeyIdentifier bytes, compute SHA-256, and check the value
  *      matches `TRUST_ANCHOR_FINGERPRINTS[<filename>]`. A `.pem` without a
  *      matching fingerprint entry fails with "unpinned trust anchor".
+ *
+ *   3. **Pinned signing keys** — every entry in `SIGNING_KEYS`
+ *      (`src/trust-anchors/signing-keys.ts`) decodes to a 32-byte Ed25519
+ *      key, its map key equals the id derived from those bytes, and its
+ *      validity window parses and is ordered. At least one key must be
+ *      active (`notAfter: null`), or no new bundle could verify.
+ *
+ *   4. **Pinned Solana anchoring wallets** — every address in
+ *      `SOLANA_ANCHOR_WALLETS` decodes to 32 bytes, and mainnet-beta has one.
  *
  * CI enforces this on every PR (Unit 6). Honest defense note: this catches
  * *inconsistent* edits but not a consistent same-PR substitution by a sole
@@ -27,7 +36,11 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 
 import { extractSkiBytes, parsePemCert } from '../src/tsa.js';
+import { resolvePinnedSigningKeys } from '../src/signing-keys.js';
 import { TRUST_ANCHOR_FINGERPRINTS } from '../src/trust-anchors/fingerprints.js';
+import { SIGNING_KEYS } from '../src/trust-anchors/signing-keys.js';
+import { SOLANA_ANCHOR_WALLETS } from '../src/trust-anchors/solana-wallets.js';
+import { base58Decode } from '../src/solana.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -112,6 +125,44 @@ function main(): number {
       failures++;
     } else {
       console.log(`✓ [fingerprint] ${file} SKI SHA-256 matches pin`);
+    }
+  }
+
+  // Check 3: pinned signing keys
+  try {
+    const keys = resolvePinnedSigningKeys(SIGNING_KEYS);
+    if (keys.size === 0) {
+      console.error('✗ [signing-keys] SIGNING_KEYS is empty — no bundle could verify');
+      failures++;
+    } else if (![...keys.values()].some((k) => k.notAfter === null)) {
+      console.error('✗ [signing-keys] no active key (every entry has notAfter set)');
+      failures++;
+    } else {
+      for (const key of keys.values()) {
+        console.log(
+          `✓ [signing-key] ${key.keyId} id matches key bytes (${key.notAfter === null ? 'active' : 'retired'})`,
+        );
+      }
+    }
+  } catch (err) {
+    console.error(`✗ [signing-keys] ${(err as Error).message}`);
+    failures++;
+  }
+
+  // Check 4: pinned Solana anchoring wallets are well-formed addresses
+  const wallets = Object.entries(SOLANA_ANCHOR_WALLETS).flatMap(([cluster, list]) =>
+    list.map((address) => ({ cluster, address })),
+  );
+  if (!SOLANA_ANCHOR_WALLETS['mainnet-beta']?.length) {
+    console.error('✗ [solana-wallets] no mainnet-beta anchoring wallet is pinned');
+    failures++;
+  }
+  for (const { cluster, address } of wallets) {
+    if (base58Decode(address)?.length !== 32) {
+      console.error(`✗ [solana-wallet] ${cluster}: ${address} is not a 32-byte base58 address`);
+      failures++;
+    } else {
+      console.log(`✓ [solana-wallet] ${cluster}: ${address} is a well-formed address`);
     }
   }
 

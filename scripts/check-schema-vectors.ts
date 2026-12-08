@@ -14,6 +14,11 @@
  * rather than by this schema check — keeping it out of this walk is
  * load-bearing.
  *
+ * Vectors listed in `EXPECTED_SCHEMA_INVALID` are malformed on purpose: they
+ * exist to show that the verifier rejects them itself rather than relying
+ * on schema validation having happened. For those the check is inverted —
+ * the vector MUST fail schema validation.
+ *
  * This runs in CI alongside the verifier-level `spec-vectors.test.ts` so
  * that schema drift is caught separately from verdict drift.
  */
@@ -29,6 +34,11 @@ const ROOT = resolve(__dirname, '..');
 const BUNDLE_SCHEMA_PATH = resolve(ROOT, 'spec/schema/bundle.v1.json');
 const DISCLOSURE_SCHEMA_PATH = resolve(ROOT, 'spec/schema/disclosure.v1.json');
 const VECTORS_DIR = resolve(ROOT, 'spec/test-vectors');
+
+/** Deliberately schema-invalid vectors → the property each one violates. */
+const EXPECTED_SCHEMA_INVALID: Record<string, string> = {
+  'fail-missing-signature.json': 'server_signature',
+};
 
 function main(): number {
   const bundleSchema = JSON.parse(readFileSync(BUNDLE_SCHEMA_PATH, 'utf8')) as Record<
@@ -62,6 +72,21 @@ function main(): number {
     const validate = isDisclosure ? validateDisclosure : validateBundle;
     const kind = isDisclosure ? 'disclosure' : 'bundle';
     const ok = validate(raw);
+    const expectedMissing = EXPECTED_SCHEMA_INVALID[file];
+    if (expectedMissing !== undefined) {
+      const cited = (validate.errors ?? []).some(
+        (e) => (e.params as { missingProperty?: string }).missingProperty === expectedMissing,
+      );
+      if (ok || !cited) {
+        console.error(
+          `✗ ${file} is expected to FAIL ${kind} schema validation for missing '${expectedMissing}', but did not`,
+        );
+        failures++;
+      } else {
+        console.log(`✓ ${file} is schema-invalid as intended (missing '${expectedMissing}')`);
+      }
+      continue;
+    }
     if (!ok) {
       console.error(`✗ ${file} failed ${kind} schema validation:`);
       for (const err of validate.errors ?? []) {

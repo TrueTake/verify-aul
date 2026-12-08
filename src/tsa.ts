@@ -13,7 +13,10 @@
  * 2. Parse as TimeStampResp (pkijs reconstructs TimeStampToken from ContentInfo)
  * 3. Extract TSTInfo → messageImprint.hashedMessage
  * 4. Check that hashedMessage matches SHA-256(hex_decode(expectedHashHex))
- * 5. Verify the CMS signature using the provided trust anchors
+ * 5. Verify the CMS signature and that the signer's certificate chains to one
+ *    of the provided trust anchors (certificates embedded in the token are
+ *    untrusted intermediates, never anchors)
+ * 6. Require the signer certificate to be a timestamping certificate
  *
  * Important: the messageImprint in the TSA token is a hash of the data that
  * was submitted to the TSA. Per tsa-provider.ts:
@@ -31,6 +34,8 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 
 const SHA256_OID = '2.16.840.1.101.3.4.2.1';
+const EXT_KEY_USAGE_OID = '2.5.29.37';
+const ID_KP_TIMESTAMPING_OID = '1.3.6.1.5.5.7.3.8';
 
 // ---------------------------------------------------------------------------
 // SKI extraction (used by core.ts for trust anchor pinning)
@@ -96,7 +101,8 @@ export interface TsaVerifyResult {
  * @param expectedMerkleRootHex - 64-char hex Merkle root that was submitted to the TSA.
  *   The TSA hashed SHA-256(hex_decode(merkleRoot)) before timestamping; we verify that match.
  * @param trustAnchors - DER-encoded X.509 certificates to use as trust anchors.
- *   Should include the TSA's signing cert or its issuer.
+ *   The token's signer certificate must chain to one of these; an empty list
+ *   fails verification.
  */
 export async function verifyTsaToken(
   tokenBase64Der: string,
@@ -156,30 +162,52 @@ export async function verifyTsaToken(
     };
   }
 
-  // 5. Verify CMS signature using trust anchors
-  // pkijs.SignedData.verify() requires the original pre-hash data as `data`
-  // and trust certs. The `data` param is the bytes that were originally hashed:
-  // the Merkle root raw bytes (hex-decoded).
-  const trustedCerts = buildTrustedCerts(signedData, trustAnchors);
+  // 5. Verify the CMS signature AND the signer's certificate chain.
+  //
+  // `checkChain: true` is what makes the trust anchors mean anything: without
+  // it pkijs only checks that the signature matches whichever certificate the
+  // token itself embeds, so a token minted by any self-made CA — with any
+  // genTime — would verify. The chain must terminate at one of `trustAnchors`.
+  // Certificates embedded in the token are used as untrusted intermediates
+  // only; they are never added to the trusted set.
+  //
+  // pkijs validates certificate validity periods at `genTime`, so a token
+  // stays verifiable after the TSA's signing certificate expires.
+  const trustedCerts = parseTrustAnchors(trustAnchors);
+  if (trustedCerts.length === 0) {
+    return { verified: false, error: 'No trust anchors available to verify the TSA token' };
+  }
 
   const merkleRootAb = toCleanArrayBuffer(merkleRootBytes);
 
-  let sigVerified = false;
+  let signerCert: pkijs.Certificate | undefined;
   try {
-    sigVerified = await signedData.verify({
+    const result = await signedData.verify({
       signer: 0,
+      checkChain: true,
       trustedCerts,
       data: merkleRootAb,
+      extendedMode: true,
     });
+    if (!result.signatureVerified || !result.signerCertificateVerified) {
+      return { verified: false, error: 'CMS signature verification failed' };
+    }
+    signerCert = result.signerCertificate ?? undefined;
   } catch (err) {
     return {
       verified: false,
-      error: `CMS signature verification failed: ${err instanceof Error ? err.message : String(err)}`,
+      error: `CMS signature verification failed: ${errorMessage(err)}`,
     };
   }
 
-  if (!sigVerified) {
-    return { verified: false, error: 'CMS signature verification failed' };
+  // 6. The signer must be a timestamping certificate (RFC 3161 §2.3:
+  // extendedKeyUsage is exactly id-kp-timeStamping). Without this, any other
+  // certificate issued under a pinned anchor could sign a TSTInfo.
+  if (!signerCert || !hasTimeStampingEku(signerCert)) {
+    return {
+      verified: false,
+      error: 'TSA token signer certificate is not a timestamping certificate',
+    };
   }
 
   return { verified: true, genTime: tstInfo.genTime };
@@ -190,25 +218,11 @@ export async function verifyTsaToken(
 // ---------------------------------------------------------------------------
 
 /**
- * Build a list of trusted certificates for CMS verification.
- * Includes certs embedded in the SignedData (certReq=true) plus user-supplied anchors.
+ * Parse the caller's trust anchors (DER) into pkijs certificates. This is the
+ * complete trusted set for chain validation — nothing from the token is added.
  */
-function buildTrustedCerts(
-  signedData: pkijs.SignedData,
-  trustAnchors: Uint8Array[],
-): pkijs.Certificate[] {
+function parseTrustAnchors(trustAnchors: Uint8Array[]): pkijs.Certificate[] {
   const certs: pkijs.Certificate[] = [];
-
-  // Certs embedded in the token (added by TSA when certReq=true)
-  if (signedData.certificates) {
-    for (const c of signedData.certificates) {
-      if (c instanceof pkijs.Certificate) {
-        certs.push(c);
-      }
-    }
-  }
-
-  // User-supplied trust anchors
   for (const anchorDer of trustAnchors) {
     try {
       const asn1 = asn1js.fromBER(toCleanArrayBuffer(anchorDer));
@@ -219,8 +233,30 @@ function buildTrustedCerts(
       // Skip malformed anchors
     }
   }
-
   return certs;
+}
+
+/** True if the certificate's extendedKeyUsage is exactly `id-kp-timeStamping`. */
+function hasTimeStampingEku(cert: pkijs.Certificate): boolean {
+  const ext = cert.extensions?.find((e) => e.extnID === EXT_KEY_USAGE_OID);
+  if (!ext) return false;
+  try {
+    const parsed = ext.parsedValue as pkijs.ExtKeyUsage | undefined;
+    const purposes = parsed?.keyPurposes;
+    return (
+      Array.isArray(purposes) && purposes.length === 1 && purposes[0] === ID_KP_TIMESTAMPING_OID
+    );
+  } catch {
+    return false;
+  }
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === 'object' && 'message' in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err);
 }
 
 /** Ensure an ArrayBuffer is not a slice of a larger buffer (pkijs requires this). */

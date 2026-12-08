@@ -15,6 +15,6 @@ export const TRUST_ANCHOR_FINGERPRINTS: Record<string, string> = {
   // FreeTSA Root CA — SKI: FA:55:0D:8C:34:66:51:43:4C:F7:E7:B3:A7:6C:95:AF:7A:E6:A4:97
   'freetsa.pem': '3b49a197a9f98d5ee1124d19bf591e5677a799b230758c1d195db9983537aaf0',
 
-  // DigiCert SHA2 Assured ID Timestamping CA — SKI: F4:B6:E1:20:1D:FE:29:AE:D2:E4:61:A5:B2:A2:25:B2:C8:17:35:6E
-  'digicert.pem': '39c96b1c3a8859f48176ece42139d97fc4eaf731c29214c24994f92167ad06e0',
+  // DigiCert Trusted G4 TimeStamping RSA4096 SHA256 2025 CA1 — SKI: EF:6F:53:4A:E9:E4:06:7C:7A:CA:E2:90:56:F6:2F:D4:49:EC:CB:4E
+  'digicert.pem': '31d175c72e228ccb450e456e403748a791acfeccef8fe9dece96031446f9d7d8',
 };

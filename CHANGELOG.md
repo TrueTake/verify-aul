@@ -6,6 +6,36 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [3.0.0] — unreleased (date at release)
+
+### Security
+
+A `pass` verdict now means **TrueTake issued the event**. Before this release it did not: a bundle that no TrueTake ledger ever produced could reach `pass`. All versions through 2.0.0 are affected; upgrade.
+
+- **BREAKING: the server signature is verified against signing keys pinned in the package.** `server_signature` was checked against the public key carried in the bundle's own `signing_keys`, so a bundle signed by any key that it also embedded verified. The signature is now checked against TrueTake's production ledger keys in `src/trust-anchors/signing-keys.ts` (full 32-byte keys; `signing_key_id` only selects one). `bundle.signing_keys` is untrusted and no longer used as key material.
+- **BREAKING: the server signature is mandatory on every bundle, Tier 1 proofs included.** The check ran only when `server_signature` and `signing_keys` were both present, so stripping them (or stripping `event` as well) skipped it. A bundle with no signature is now `fail`. The verdict is also guarded where it is formed: no `pass` or `partial` without a passing `server_signature` check. Tier 1 proofs issued without a signature no longer verify and must be re-issued.
+- **BREAKING: a TSA token's signer must chain to a pinned CA.** The CMS signature was verified against whatever certificate the token embedded, without validating the chain, so a token from a self-made CA — with any `genTime` — passed. Chain validation is now enforced, certificates inside a token are never trusted, and the signer must be a timestamping certificate (`extendedKeyUsage` exactly `id-kp-timeStamping`).
+- **The pinned DigiCert anchor is replaced.** `src/trust-anchors/digicert.pem` was *DigiCert SHA2 Assured ID Timestamping CA* (2016), which does not issue the certificates DigiCert's timestamping service signs with today; that went unnoticed because the chain was never checked. It is now *DigiCert Trusted G4 TimeStamping RSA4096 SHA256 2025 CA1*, DigiCert's timestamping-only issuing CA.
+- **BREAKING: the Solana anchor is verified from the transaction's own bytes and signature.** The check was a substring search for the root over `meta.logMessages` — text any program the transaction invokes can write — with no look at who sent the transaction or whether it succeeded. The verifier now fetches the raw transaction, verifies the fee payer's Ed25519 signature over the message, requires the fee payer to be TrueTake's anchoring wallet (pinned per cluster in `src/trust-anchors/solana-wallets.ts`; production anchors on `mainnet-beta` only), and requires a memo instruction in the signed message whose data is exactly the root. An RPC endpoint can no longer fabricate an anchor; it is trusted only for finality, success (`meta.err === null`) and time. A passing check reports `slot=… payer=…`.
+- **Pinned signing keys have validity windows** (new `signing_key_validity` check). A retired key's `notAfter` is compared against the CA-signed `genTime` of the bundle's TSA tokens, so a leaked retired key cannot sign new events. Bundle-supplied timestamps and RPC-reported Solana block times are not used for this.
+
+### Added
+
+- `VerifyOptions.signingKeys` and the CLI flag `--signing-keys <path>`: additional ledger signing keys to trust, for bundles from non-production environments. The file is either an array of `{ public_key_base64url, not_before?, not_after? }` or a JWK Set saved from an environment's `/.well-known/ledger-public-key.json`. Keys supplied this way are the caller's responsibility.
+- `VerifyOptions.solanaAnchorWallets`: the anchoring wallets of a ledger whose key was supplied through `signingKeys`. Without it, the sender of such a bundle's Solana anchor is unchecked and reported as such.
+- `SIGNING_KEYS`, `SOLANA_ANCHOR_WALLETS` and the `PinnedSigningKey` / `SigningKey` types are exported from the package root.
+- Three reference vectors: `fail-missing-signature`, `fail-untrusted-signing-key` and `fail-retired-signing-key`. Each reuses a pass vector's real TSA tokens, so the signature is the only thing wrong with it.
+- `checkSolanaAnchorTransaction` / `parseSolanaTransaction`, exported from the package root: the offline part of the Solana check, tested against a recorded real TrueTake mainnet anchor (`src/__fixtures__/truetake-mainnet-anchor.json`).
+- `src/forgery.test.ts`: forged bundles run through the production entry point, each asserted to fail on the specific check that should reject it.
+
+### Changed
+
+- **BREAKING (result shape):** `server_signature` now appears in the checks of every result, and a new `signing_key_validity` check follows the anchor checks. A passing `server_signature` carries `details: "key=<id> (pinned|caller-supplied)"`.
+- **BREAKING (reference vectors):** every bundle vector is now signed by a fixtures key whose private seed is public (`spec/fixtures-trust-anchors/signing-keys.ts`). The vectors produce their documented verdicts only when those keys are supplied as additional trusted keys; against the production key set they all fail on `server_signature`, by design. `fail-trust-anchor-mismatch` now fails on certificate-chain validation (it previously failed on an ASN.1 parse error and never reached the trust check).
+- `spec/v1.md` is revised in place — § 1.0 (soundness statement), § 4.3, § 4.5, § 4.6, § 5 (pass invariant), § 6.2, § 7 — and `spec/schema/bundle.v1.json` now requires `server_signature` and `signing_key_id` on every bundle. `bundle_schema_version` stays `1`: the wire format gains no fields, and the earlier algorithm is not kept as an alternative because accepting it is never safe.
+- The hosted verifier's verdict labels state what was established ("signed by TrueTake's ledger key; all anchors verified") instead of "bundle fully verified".
+- `npm run fixtures:generate:offline` now also re-signs the bundle vectors (deterministic), and CI gates on byte-equality of all of `spec/test-vectors/`.
+
 ### Changed
 
 - `bin.verify-aul` in `package.json` drops its leading `./` (`npm pkg fix`). npm already stored it that way when publishing 2.0.0, and warned that it had "auto-corrected" the field; this removes the warning. The published CLI is unaffected.

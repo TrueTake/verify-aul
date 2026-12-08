@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Fingerprint-set disjointness check.
+ * Production / fixtures disjointness check.
  *
  * Asserts that the production trust-anchor fingerprint set and the fixtures
- * fingerprint set have empty intersection. Defends against a silent bug
+ * fingerprint set have empty intersection, and likewise that no fixtures
+ * ledger signing key appears among the pinned production signing keys. Defends against a silent bug
  * where a fixtures fingerprint accidentally bleeds into the production pin
  * map — a verifier running the test suite would otherwise pollute its
  * production trust set.
@@ -12,31 +13,66 @@
  */
 
 import { TRUST_ANCHOR_FINGERPRINTS } from '../src/trust-anchors/fingerprints.js';
+import { SIGNING_KEYS } from '../src/trust-anchors/signing-keys.js';
 import { TRUST_ANCHOR_FINGERPRINTS_FIXTURES } from '../spec/fixtures-trust-anchors/fingerprints.js';
+import {
+  FIXTURES_SIGNING_KEYS,
+  FIXTURES_UNTRUSTED_PUBLIC_KEY,
+} from '../spec/fixtures-trust-anchors/signing-keys.js';
+
+/**
+ * Public keys that must never be pinned as production signing keys, beyond
+ * the spec fixtures: the TrueTake platform's software signer, used in CI and
+ * local development, derives its key from a fixed seed that is in the
+ * platform's source. Anyone with that source can sign with it.
+ */
+const KNOWN_NON_PRODUCTION_SIGNING_KEYS = [
+  '0-_pp2ekKYvQxs5tsVW78fgT8aIKPx7Oc5qW2O0QHJ4', // platform software signer (dev/CI)
+];
+
+function reportOverlap(what: string, overlap: string[]): number {
+  if (overlap.length === 0) return 0;
+  console.error(`✗ ${what} sets are NOT disjoint. Overlapping values:`);
+  for (const v of overlap) {
+    console.error(`  ${v}`);
+  }
+  console.error(
+    `\nThis is a critical bug: a fixtures ${what.toLowerCase()} must never be in the production pin set.`,
+  );
+  return 1;
+}
 
 function main(): number {
   const prodValues = new Set(Object.values(TRUST_ANCHOR_FINGERPRINTS));
   const fixturesValues = new Set(Object.values(TRUST_ANCHOR_FINGERPRINTS_FIXTURES));
-
-  const intersection = [...fixturesValues].filter((v) => prodValues.has(v));
-
-  if (intersection.length > 0) {
-    console.error('✗ Fingerprint sets are NOT disjoint. Overlapping values:');
-    for (const v of intersection) {
-      console.error(`  ${v}`);
-    }
-    console.error(
-      '\nThis is a critical bug: a fixtures anchor must never be in the production pin set.',
+  let failures = reportOverlap(
+    'Fingerprint',
+    [...fixturesValues].filter((v) => prodValues.has(v)),
+  );
+  if (failures === 0) {
+    console.log(
+      `✓ Fingerprint sets are disjoint (production: ${prodValues.size}, fixtures: ${fixturesValues.size}).`,
     );
-    return 1;
   }
 
-  const prodCount = Object.keys(TRUST_ANCHOR_FINGERPRINTS).length;
-  const fixturesCount = Object.keys(TRUST_ANCHOR_FINGERPRINTS_FIXTURES).length;
-  console.log(
-    `✓ Fingerprint sets are disjoint (production: ${prodCount}, fixtures: ${fixturesCount}).`,
-  );
-  return 0;
+  // Signing keys: the fixtures keys have PUBLIC private seeds. One of them in
+  // the production pin set would let anyone forge a passing bundle.
+  const prodKeys = new Set(Object.values(SIGNING_KEYS).map((k) => k.publicKeyBase64Url));
+  const prodKeyIds = new Set(Object.keys(SIGNING_KEYS));
+  const fixturesKeys = [
+    ...FIXTURES_SIGNING_KEYS.map((k) => k.publicKeyBase64Url),
+    FIXTURES_UNTRUSTED_PUBLIC_KEY,
+    ...KNOWN_NON_PRODUCTION_SIGNING_KEYS,
+  ];
+  const keyOverlap = fixturesKeys.filter((k) => prodKeys.has(k) || prodKeyIds.has(k));
+  failures += reportOverlap('Signing key', keyOverlap);
+  if (keyOverlap.length === 0) {
+    console.log(
+      `✓ Signing-key sets are disjoint (production: ${prodKeys.size}, fixtures + known non-production: ${fixturesKeys.length}).`,
+    );
+  }
+
+  return failures > 0 ? 1 : 0;
 }
 
 const isDirectInvocation = import.meta.url === `file://${process.argv[1]}`;

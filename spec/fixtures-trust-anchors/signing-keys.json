@@ -1,0 +1,12 @@
+[
+  {
+    "public_key_base64url": "iPnddOPSNoAsOLvYOaPMHVoQmNiem2_GntTyXFC2kWE",
+    "not_before": "2026-01-01T00:00:00.000Z",
+    "not_after": null
+  },
+  {
+    "public_key_base64url": "mDG7PTRZhCvBLhtwLiwv6US7pMWBAlHn9MrWBpn6mVI",
+    "not_before": "2025-01-01T00:00:00.000Z",
+    "not_after": "2026-01-01T00:00:00.000Z"
+  }
+]

@@ -17,6 +17,7 @@ import {
 } from '../field-commitment.js';
 import type {
   Disclosure,
+  SigningKey,
   VerificationBundle,
   VerificationResult,
   Verdict,
@@ -34,6 +35,8 @@ export interface VerifyFieldCommandOptions {
   /** Path to candidate file; mutually exclusive with `candidate`. */
   candidateFile: string | null;
   trustAnchorsDer?: Uint8Array[];
+  /** Extra ledger signing keys to trust (from `--signing-keys`). */
+  signingKeys?: SigningKey[];
   solanaRpcUrl?: string;
   json: boolean;
   verbose: boolean;
@@ -340,6 +343,9 @@ export async function runVerifyFieldCommand(opts: VerifyFieldCommandOptions): Pr
   const verifyOpts: Parameters<typeof verifyBundle>[1] = {};
   if (opts.trustAnchorsDer && opts.trustAnchorsDer.length > 0) {
     verifyOpts.trustAnchors = opts.trustAnchorsDer;
+  }
+  if (opts.signingKeys && opts.signingKeys.length > 0) {
+    verifyOpts.signingKeys = opts.signingKeys;
   }
   if (opts.solanaRpcUrl) {
     verifyOpts.solanaRpcUrl = opts.solanaRpcUrl;

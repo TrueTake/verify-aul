@@ -15,3 +15,5 @@
 **Verdict:** `fail`.
 
 **Note on multiple failures:** this vector intentionally surfaces two failures so both the Merkle-arithmetic defense and the "confirmed-bundle-must-carry-anchors" structural defense are exercised. A production bundle would never emit an empty `anchors` array on a confirmed status.
+
+**Signature.** The bundle is signed by the fixtures active key so that it fails only for the reason above (and stays schema-valid). See § 7 for how fixtures-signed vectors are verified.

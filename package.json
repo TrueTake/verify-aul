@@ -1,6 +1,6 @@
 {
   "name": "@truetake/verify-aul",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Verifier for TrueTake Authorized Use Ledger (AUL) bundles. Pinned trust anchors, RFC 8785 canonicalization, RFC 6962 Merkle proofs, RFC 3161 TSA tokens, Solana memo anchors, Ed25519 signatures.",
   "type": "module",
   "engines": {
@@ -69,7 +69,9 @@
     "exclude": [
       "src/**/*.test.ts",
       "src/cli/**/fixtures/**",
-      "src/cli/__test-utils__/**"
+      "src/cli/__test-utils__/**",
+      "src/__test-utils__/**",
+      "src/__fixtures__/**"
     ],
     "project": "./tsconfig.json"
   },

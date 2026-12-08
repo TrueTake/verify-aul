@@ -15,3 +15,5 @@
 **Verifier behavior:** `checks = [{ check: "bundle_schema_version", status: "fail" }]` and an immediate `fail` verdict — Check 1 short-circuits the rest of the pipeline.
 
 **Note:** status is `pending` rather than `confirmed` so the vector is structurally valid against `schema/bundle.v1.json` (the schema's `allOf` conditional requires `merkle_proof` + `anchors` only for confirmed/partial). The version mismatch is what drives the verdict; `status` is incidental.
+
+**Signature.** The bundle is signed by the fixtures active key so that it fails only for the reason above (and stays schema-valid). See § 7 for how fixtures-signed vectors are verified.
