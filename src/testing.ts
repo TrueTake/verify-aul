@@ -3,10 +3,11 @@
  *
  * The production API (`verifyBundle` from `@truetake/verify-aul`) enforces the
  * pinned production trust anchors at load time. That means tests cannot
- * exercise the trust-anchor-mismatch path, and cannot verify pass vectors
- * signed under a fixtures CA, without an alternative entry point.
+ * exercise the trust-anchor-mismatch path without an alternative entry point.
  *
  * `verifyBundleForTesting` accepts a `trustAnchorFingerprints` override.
+ * (To verify bundles signed by a non-production ledger key, no testing entry
+ * point is needed: pass the key through the public `signingKeys` option.)
  * Third-party implementers reading the spec never see this on the main API
  * surface; it's reached only through the `./testing` subpath export declared
  * in `package.json.exports`.

@@ -42,7 +42,14 @@ export interface MerkleProof {
   root: string; // 64-char lowercase hex
 }
 
-/** Signing key embedded in a Tier 2 bundle. */
+/**
+ * Signing key embedded in a bundle.
+ *
+ * Untrusted input: the verifier never uses these bytes as key material. The
+ * signature is verified against the verifier's own pinned key set (or keys the
+ * caller supplied via `VerifyOptions.signingKeys`); an entry here is only
+ * cross-checked for consistency with the trusted key of the same id.
+ */
 export interface BundleSigningKey {
   fingerprint: string; // 16-char base64url fingerprint
   public_key_base64url: string; // raw 32-byte Ed25519 public key, base64url encoded
@@ -68,8 +75,12 @@ export type Anchor = SolanaAnchor | TsaAnchor;
 /**
  * Verification bundle shape.
  *
- * Tier 1 (no auth): omits `event`, `server_signature`, `signing_key_id`,
- * `signing_keys`. These fields are present only in Tier 2 bundles.
+ * Tier 1 (no auth): omits `event`. Tier 2 includes it.
+ *
+ * Every bundle, Tier 1 included, must carry `server_signature` and
+ * `signing_key_id`: the signature is over `event_hash`, so it discloses
+ * nothing about the event, and it is the only thing that ties a bundle to
+ * TrueTake. A bundle without one verifies `fail`.
  *
  * Pending bundles (status === 'pending') omit `merkle_proof` and `anchors`.
  */
@@ -81,8 +92,13 @@ export interface VerificationBundle {
 
   // Tier 2 only (present when authorized deal-party or admin fetches):
   event?: Record<string, unknown>; // HashInputV2 JSON object
-  server_signature?: string; // 128-char hex Ed25519 signature
-  signing_key_id?: string; // 16-char base64url fingerprint
+
+  // Required for any verdict other than `fail` (optional in the type because
+  // the verifier has to handle bundles that omit them):
+  server_signature?: string; // 128-char hex Ed25519 signature over event_hash bytes
+  signing_key_id?: string; // 16-char base64url id of the signing key
+
+  // Informational and untrusted (see BundleSigningKey):
   signing_keys?: BundleSigningKey[];
 
   // Present on confirmed/partial bundles:
@@ -122,13 +138,63 @@ export interface VerificationResult {
 // Verifier options
 // ---------------------------------------------------------------------------
 
+/**
+ * A ledger signing key supplied by the caller (see `VerifyOptions.signingKeys`).
+ * The key id a bundle selects it by is derived from the key bytes:
+ * `base64url(SHA-256(raw public key))[:16]`.
+ */
+export interface SigningKey {
+  /** Raw 32-byte Ed25519 public key, unpadded base64url (43 chars). */
+  publicKeyBase64Url: string;
+  /**
+   * Optional lower bound on the anchor time of bundles this key signed: an
+   * RFC 3339 instant with `Z` or a numeric offset (`2026-01-01T00:00:00Z`).
+   * `null`/absent = no lower bound.
+   */
+  notBefore?: string | null;
+  /**
+   * Optional upper bound (set for a retired key), in the same format;
+   * `null`/absent = still active.
+   */
+  notAfter?: string | null;
+}
+
 export interface VerifyOptions {
   /**
    * Additional trust anchors (DER-encoded X.509 certificates as Uint8Arrays).
    * These are additive — they extend the bundled anchors, and they skip the
-   * SubjectKeyIdentifier pin check (user supplies them explicitly).
+   * SubjectKeyIdentifier pin check (user supplies them explicitly). A TSA
+   * token's signer certificate must chain to a bundled or supplied anchor.
    */
   trustAnchors?: Uint8Array[];
+
+  /**
+   * Additional ledger signing keys to accept, on top of the TrueTake
+   * production keys pinned in the package. Additive, and entirely the
+   * caller's responsibility: a bundle signed by one of these keys can reach
+   * `pass`, so only supply keys obtained from a source you trust (for example
+   * a non-production TrueTake environment's
+   * `/.well-known/ledger-public-key.json`). Never populate this from the
+   * bundle being verified. A pinned key always takes precedence over a
+   * supplied key with the same id.
+   */
+  signingKeys?: SigningKey[];
+
+  /**
+   * Solana wallets (base58 addresses) that anchor for the ledgers whose keys
+   * are given in `signingKeys`. Only consulted when the bundle's signature
+   * was verified by a caller-supplied key: its Solana anchor transaction
+   * must then have been signed, as fee payer, by one of these wallets, on
+   * any cluster — and the bundle needs at least one such anchor to reach
+   * `pass`; without one the verdict is capped at `partial` (an `issuer_anchor`
+   * check says why). Omit to leave the sender of such a bundle's Solana
+   * anchor unchecked, in which case no Solana anchor is required for `pass`.
+   *
+   * Has no effect on a bundle signed by a pinned production key: those must
+   * be anchored by a wallet pinned in the package, and likewise need at least
+   * one such anchor to reach `pass`.
+   */
+  solanaAnchorWallets?: string[];
 
   /**
    * Override the Solana RPC endpoint.

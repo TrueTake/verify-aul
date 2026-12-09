@@ -7,19 +7,27 @@
  *
  * For fast unit tests we focus on:
  *   - PEM parsing and SKI extraction (using the real bundled certs)
- *   - messageImprint mismatch detection (the hash-check path is pure logic)
  *   - Structure errors (malformed token DER)
- *   - The unknown-CA path (no trust anchors → CMS verify fails)
+ *   - Certificate-chain enforcement, offline: the real FreeTSA + DigiCert
+ *     tokens in the reference vectors against the pinned anchors, and
+ *     well-formed tokens from a locally generated CA that must be rejected
  *
  * Integration tests that require real TSA tokens are gated behind
  * process.env.TSA_INTEGRATION.
  */
 
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect } from 'vitest';
+
+import { buildFixturesCa, signFixturesTimeStampToken } from '../spec/tools/fixtures-ca.js';
 
 import { extractSkiBytes, parsePemCert, verifyTsaToken } from './tsa.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 // ---------------------------------------------------------------------------
 // Bundled cert PEM content (same as what core.ts uses)
@@ -139,6 +147,85 @@ describe('verifyTsaToken error paths', () => {
     const result = await verifyTsaToken('', 'a'.repeat(64), []);
     expect(result.verified).toBe(false);
     expect(result.error).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// verifyTsaToken — certificate-chain enforcement (offline)
+//
+// The reference vectors carry real FreeTSA + DigiCert tokens over a known
+// root, so the chain checks run without a network.
+// ---------------------------------------------------------------------------
+
+describe('verifyTsaToken trust-anchor enforcement', () => {
+  const VECTOR = JSON.parse(
+    readFileSync(resolve(__dirname, '..', 'spec', 'test-vectors', 'tier1-pass.json'), 'utf8'),
+  ) as { merkle_proof: { root: string }; anchors: Array<{ type: string; token: string }> };
+  const ROOT = VECTOR.merkle_proof.root;
+  const token = (type: string) => VECTOR.anchors.find((a) => a.type === type)!.token;
+  const FREETSA_DER = parsePemCert(FREETSA_PEM);
+  const DIGICERT_DER = parsePemCert(
+    readFileSync(resolve(__dirname, 'trust-anchors', 'digicert.pem'), 'utf8'),
+  );
+
+  it('verifies a real FreeTSA token against the pinned FreeTSA root', async () => {
+    const result = await verifyTsaToken(token('tsa_freetsa'), ROOT, [FREETSA_DER]);
+    expect(result).toMatchObject({ verified: true });
+    expect(result.genTime?.toISOString()).toMatch(/^2026-04-17/);
+  });
+
+  it('verifies a real DigiCert token against the pinned DigiCert timestamping CA', async () => {
+    const result = await verifyTsaToken(token('tsa_digicert'), ROOT, [DIGICERT_DER]);
+    expect(result).toMatchObject({ verified: true });
+  });
+
+  it('rejects a real token when its issuer is not among the trust anchors', async () => {
+    const a = await verifyTsaToken(token('tsa_digicert'), ROOT, [FREETSA_DER]);
+    expect(a.verified).toBe(false);
+    expect(a.error).toMatch(/certificate/i);
+    const b = await verifyTsaToken(token('tsa_freetsa'), ROOT, [DIGICERT_DER]);
+    expect(b.verified).toBe(false);
+  });
+
+  it('rejects every token when there are no trust anchors (embedded certs are not trusted)', async () => {
+    const result = await verifyTsaToken(token('tsa_digicert'), ROOT, []);
+    expect(result.verified).toBe(false);
+    expect(result.error).toMatch(/trust anchors/i);
+  });
+
+  it('rejects a real token presented for a different root', async () => {
+    const result = await verifyTsaToken(token('tsa_digicert'), 'f'.repeat(64), [DIGICERT_DER]);
+    expect(result.verified).toBe(false);
+    expect(result.error).toMatch(/messageImprint/);
+  });
+
+  it('rejects a well-formed token from a self-made CA, and accepts it once that CA is trusted', async () => {
+    const ca = await buildFixturesCa();
+    const forged = await signFixturesTimeStampToken(ca, ROOT);
+
+    const untrusted = await verifyTsaToken(forged.tokenBase64Der, ROOT, [FREETSA_DER, DIGICERT_DER]);
+    expect(untrusted.verified).toBe(false);
+    expect(untrusted.error).toMatch(/certificate/i);
+
+    const trusted = await verifyTsaToken(forged.tokenBase64Der, ROOT, [parsePemCert(ca.caCertPem)]);
+    expect(trusted).toMatchObject({ verified: true });
+  });
+
+  it('rejects a token whose signer chains to a trusted CA but is not a timestamping certificate', async () => {
+    // serverAuth instead of timeStamping: any other certificate issued under
+    // a pinned anchor must not be able to sign a TSTInfo.
+    const ca = await buildFixturesCa({ tsaExtKeyUsage: ['1.3.6.1.5.5.7.3.1'] });
+    const forged = await signFixturesTimeStampToken(ca, ROOT);
+    const result = await verifyTsaToken(forged.tokenBase64Der, ROOT, [parsePemCert(ca.caCertPem)]);
+    expect(result.verified).toBe(false);
+    expect(result.error).toMatch(/not a timestamping certificate/);
+
+    const noEku = await buildFixturesCa({ tsaExtKeyUsage: null });
+    const forged2 = await signFixturesTimeStampToken(noEku, ROOT);
+    const result2 = await verifyTsaToken(forged2.tokenBase64Der, ROOT, [
+      parsePemCert(noEku.caCertPem),
+    ]);
+    expect(result2.verified).toBe(false);
   });
 });
 

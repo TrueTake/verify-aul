@@ -50,7 +50,12 @@ export interface FixturesCa {
 }
 
 /** Generate a self-signed fixtures root CA + a TSA signing cert issued by it. */
-export async function buildFixturesCa(): Promise<FixturesCa> {
+export async function buildFixturesCa(
+  opts: {
+    /** extendedKeyUsage of the TSA signing cert. Tests override it to build a non-timestamping signer. */
+    tsaExtKeyUsage?: string[] | null;
+  } = {},
+): Promise<FixturesCa> {
   const caKeys = await webcrypto.subtle.generateKey(
     {
       name: 'RSASSA-PKCS1-v1_5',
@@ -69,7 +74,7 @@ export async function buildFixturesCa(): Promise<FixturesCa> {
     issuerSki: FIXTURES_CA_SKI,
     serial: 1,
     isCa: true,
-    keyUsageBits: [true, false, false, false, false, true, true, false, false], // digitalSignature + keyCertSign + cRLSign
+    keyUsageBits: [true, false, false, false, false, true, true], // digitalSignature + keyCertSign + cRLSign
     extKeyUsage: null,
     publicKey: caKeys.publicKey as CryptoKey,
     signingPrivateKey: caKeys.privateKey as CryptoKey,
@@ -93,8 +98,8 @@ export async function buildFixturesCa(): Promise<FixturesCa> {
     issuerSki: FIXTURES_CA_SKI,
     serial: 2,
     isCa: false,
-    keyUsageBits: [true, false, false, false, false, false, false, false, false], // digitalSignature
-    extKeyUsage: [ID_KP_TIMESTAMPING],
+    keyUsageBits: [true], // digitalSignature
+    extKeyUsage: opts.tsaExtKeyUsage === undefined ? [ID_KP_TIMESTAMPING] : opts.tsaExtKeyUsage,
     publicKey: tsaKeys.publicKey as CryptoKey,
     signingPrivateKey: caKeys.privateKey as CryptoKey,
   });
@@ -162,6 +167,13 @@ export async function signFixturesTimeStampToken(
   });
 
   await signedData.sign(fixtures.tsaPrivateKey, 0, 'SHA-256', tstInfoDer);
+
+  // pkijs re-wraps eContent as a *constructed* OCTET STRING, which the
+  // verifier's TSTInfo parser rejects before it ever looks at the signer —
+  // the token would fail for the wrong reason. Real TSAs emit a primitive
+  // OCTET STRING, so restore one: this token must be well-formed in every
+  // respect except that its CA is not a pinned trust anchor.
+  signedData.encapContentInfo.eContent = new asn1js.OctetString({ valueHex: tstInfoDer });
 
   const contentInfo = new pkijs.ContentInfo({
     contentType: ID_SIGNED_DATA,

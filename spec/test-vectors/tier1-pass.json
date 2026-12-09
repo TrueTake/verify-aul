@@ -2,6 +2,8 @@
   "bundle_schema_version": 1,
   "status": "confirmed",
   "event_hash": "903c6bb582f7b40634cd0b3b7602bd85008ea6dcb9e78af4e1b242c54b419b88",
+  "server_signature": "2ae2360891e1ff80b51f494ac3bc67dc1198c6ac0e26ae1433b63608f2185e83413facd794cedcaadb929c4dfb1b8407a8e7965b0e76f1b5f112ecc8cf6c9f04",
+  "signing_key_id": "i49Lt9OxooyeuOyg",
   "merkle_proof": {
     "leaf_index": 0,
     "siblings": [],

@@ -1,7 +1,8 @@
 /**
  * Shared entry point for the `bundle` and `proof` subcommands.
  *
- * Tier 1 proofs and Tier 2 bundles flow through the same verifier core; the
+ * Tier 1 proofs and Tier 2 bundles flow through the same verifier core (both
+ * must carry a server signature by a trusted key); the
  * label ("bundle" / "proof") is only used to style the report output and the
  * usage hint in error messages.
  */
@@ -10,13 +11,17 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { verifyBundle } from '../core.js';
-import type { VerificationBundle, VerifyOptions } from '../types.js';
+import type { SigningKey, VerificationBundle, VerifyOptions } from '../types.js';
 
 import { formatJson, formatText } from './report.js';
 
 export interface VerifyCommandOptions {
   filePath: string;
   trustAnchorsDer?: Uint8Array[];
+  /** Extra ledger signing keys to trust (from `--signing-keys`). */
+  signingKeys?: SigningKey[];
+  /** Anchoring wallets of the supplied keys' ledger (from `--solana-anchor-wallets`). */
+  solanaAnchorWallets?: string[];
   solanaRpcUrl?: string;
   json: boolean;
   verbose: boolean;
@@ -34,7 +39,7 @@ export async function runVerifyCommand(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(
-      `Error: could not read file: ${msg}\nUsage: verify-aul ${label} <file.json> [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]\n`,
+      `Error: could not read file: ${msg}\nUsage: verify-aul ${label} <file.json> [--signing-keys <path>] [--solana-anchor-wallets <addr[,addr...]>] [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]\n`,
     );
     process.exit(2);
   }
@@ -52,6 +57,12 @@ export async function runVerifyCommand(
   const verifyOptions: VerifyOptions = {};
   if (opts.trustAnchorsDer && opts.trustAnchorsDer.length > 0) {
     verifyOptions.trustAnchors = opts.trustAnchorsDer;
+  }
+  if (opts.signingKeys && opts.signingKeys.length > 0) {
+    verifyOptions.signingKeys = opts.signingKeys;
+  }
+  if (opts.solanaAnchorWallets && opts.solanaAnchorWallets.length > 0) {
+    verifyOptions.solanaAnchorWallets = opts.solanaAnchorWallets;
   }
   if (opts.solanaRpcUrl) {
     verifyOptions.solanaRpcUrl = opts.solanaRpcUrl;

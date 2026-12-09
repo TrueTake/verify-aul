@@ -15,12 +15,12 @@
     },
     "artifact_references": []
   },
-  "server_signature": "39e981f586c402f0658f8046623b446fc107a197d3b71916b16b4d84196ddefe567e5081d7bd16428ad8e8f4c22d1eb91f6cf17e828295396136f4d245a12508",
-  "signing_key_id": "qAYT3IPD0Y3GBqoH",
+  "server_signature": "71cec0c6a863c6b3f6d15f8e459edb0c7105056c2d1265f3c28b3f4f04ddeca258145fc673a543a93d2a9c7a490d544a394284592384aef9b81c870b7b2bfc0e",
+  "signing_key_id": "i49Lt9OxooyeuOyg",
   "signing_keys": [
     {
-      "fingerprint": "qAYT3IPD0Y3GBqoH",
-      "public_key_base64url": "WT7dxbUXkjtASmG0j905fIaNZM_XqXOuYxeXHWt2Olo",
+      "fingerprint": "i49Lt9OxooyeuOyg",
+      "public_key_base64url": "iPnddOPSNoAsOLvYOaPMHVoQmNiem2_GntTyXFC2kWE",
       "status": "active"
     }
   ],

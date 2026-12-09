@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = resolve(__dirname, 'fixtures');
+const SPEC_VECTORS_DIR = resolve(__dirname, '..', '..', 'spec', 'test-vectors');
 
 // ---------------------------------------------------------------------------
 // Mock verifyBundle before importing the handler
@@ -24,9 +25,11 @@ vi.mock('../core.js', () => ({
   verifyBundle: vi.fn(),
 }));
 
+import { FIXTURES_SIGNING_KEYS } from '../../spec/fixtures-trust-anchors/signing-keys.js';
 import { verifyBundle } from '../core.js';
 import type { VerificationResult } from '../types.js';
 import { captureRun } from './__test-utils__/capture-run.js';
+import type { JsonReport } from './report.js';
 import { runProofCommand } from './verify-proof.js';
 
 // ---------------------------------------------------------------------------
@@ -63,6 +66,9 @@ const TIER1_FAIL_RESULT: VerificationResult = {
 describe('verify-proof CLI', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Reset, not just clear: one test installs the real verifier as the
+    // mock's implementation, which must not leak into the next.
+    vi.mocked(verifyBundle).mockReset();
   });
 
   afterEach(() => {
@@ -270,6 +276,53 @@ describe('verify-proof CLI', () => {
         expect.any(Object),
         expect.objectContaining({ trustAnchors: expect.any(Array) }),
       );
+    });
+  });
+
+  describe('--signing-keys / --solana-anchor-wallets', () => {
+    it('passes signingKeys and solanaAnchorWallets to verifyBundle', async () => {
+      vi.mocked(verifyBundle).mockResolvedValue(TIER1_PASS_RESULT);
+
+      await captureRun(() =>
+        runProofCommand({
+          filePath: resolve(FIXTURES_DIR, 'tier1-proof-pass.json'),
+          signingKeys: FIXTURES_SIGNING_KEYS,
+          solanaAnchorWallets: ['9HMQ9a8UJ7UQz99rjAkC57R31VenLNkktMTqy5DgP11o'],
+          json: false,
+          verbose: false,
+        }),
+      );
+
+      expect(vi.mocked(verifyBundle)).toHaveBeenCalledWith(expect.any(Object), {
+        signingKeys: FIXTURES_SIGNING_KEYS,
+        solanaAnchorWallets: ['9HMQ9a8UJ7UQz99rjAkC57R31VenLNkktMTqy5DgP11o'],
+      });
+    });
+
+    // The real verifier, on a reference vector signed by a fixtures key: the
+    // keys reaching verifyBundle is the difference between pass and fail.
+    it('a fixtures-signed proof passes with the fixtures keys and fails on server_signature without', async () => {
+      const actual = await vi.importActual<typeof import('../core.js')>('../core.js');
+      vi.mocked(verifyBundle).mockImplementation(actual.verifyBundle);
+      const filePath = resolve(SPEC_VECTORS_DIR, 'tier1-pass.json');
+
+      const withKeys = await captureRun(() =>
+        runProofCommand({ filePath, signingKeys: FIXTURES_SIGNING_KEYS, json: true, verbose: false }),
+      );
+      expect(withKeys.exitCode).toBe(0);
+      const passed = JSON.parse(withKeys.stdout) as JsonReport;
+      expect(passed.verdict).toBe('pass');
+      expect(passed.checks.find((c) => c.check === 'server_signature')?.status).toBe('pass');
+
+      const withoutKeys = await captureRun(() =>
+        runProofCommand({ filePath, json: true, verbose: false }),
+      );
+      expect(withoutKeys.exitCode).toBe(1);
+      const failed = JSON.parse(withoutKeys.stdout) as JsonReport;
+      expect(failed.verdict).toBe('fail');
+      expect(failed.checks.filter((c) => c.status === 'fail').map((c) => c.check)).toEqual([
+        'server_signature',
+      ]);
     });
   });
 

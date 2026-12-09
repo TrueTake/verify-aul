@@ -9,9 +9,10 @@
 **Expected check records:**
 
 - `bundle_schema_version` → `pass`
+- `server_signature` → `pass` (fixtures active key)
 - `merkle_inclusion` → `pass` (single-leaf tree: `root = SHA-256(0x00 || event_hash_bytes)` — computable deterministically)
 - `anchor:tsa_freetsa` → `fail` (error: `Failed to parse TimeStampToken DER` or equivalent)
 
 **Verdict:** `fail`.
 
-**Note:** a stronger `fail-bad-anchor` vector would ship a structurally-well-formed token signed by a *different* CA whose fingerprint is not in the verifier's pin set — exercising the CMS signature-verification path. That vector requires the fixtures CA (Unit 4b). Until the generator lands, this deterministic "bad-parse" variant fills the slot by exercising the same error-surface from a different angle.
+**Note:** the structurally well-formed counterpart — a valid token signed by a CA outside the pin set — is `fail-trust-anchor-mismatch`.

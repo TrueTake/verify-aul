@@ -7,10 +7,19 @@
 
 import type { VerificationResult } from '../src/index.js';
 
+// The labels say what the verdict establishes and no more. This page calls
+// `verifyBundle` with no extra signing keys, so a non-fail verdict means the
+// event hash was signed by a TrueTake production ledger key pinned in the
+// package. A Tier 1 proof shows that for a hash; only a Tier 2 bundle also
+// shows the event's contents. PARTIAL covers every way the anchoring can fall
+// short without a check failing: still pending, a provider that failed at
+// issuance, or no Solana anchor from TrueTake's anchoring wallet (the
+// `issuer_anchor` entry in the check list says which).
 const VERDICT_LABEL: Record<VerificationResult['verdict'], string> = {
-  pass: 'PASS — bundle fully verified',
-  partial: 'PARTIAL — not fully verified',
-  fail: 'FAIL — verification error',
+  pass: 'PASS — signed by TrueTake’s ledger key; all anchors verified',
+  partial:
+    'PARTIAL — signed by TrueTake’s ledger key; anchoring incomplete or not tied to TrueTake’s anchoring wallet',
+  fail: 'FAIL — not verified',
 };
 
 export function renderReport(result: VerificationResult): void {

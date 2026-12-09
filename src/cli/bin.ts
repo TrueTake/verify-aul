@@ -3,8 +3,8 @@
  * AUL verification CLI
  *
  * Usage:
- *   npx @truetake/verify-aul bundle       <file.json> [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]
- *   npx @truetake/verify-aul proof        <file.json> [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]
+ *   npx @truetake/verify-aul bundle       <file.json> [--signing-keys <path>] [--solana-anchor-wallets <addr[,addr...]>] [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]
+ *   npx @truetake/verify-aul proof        <file.json> [--signing-keys <path>] [--solana-anchor-wallets <addr[,addr...]>] [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]
  *   npx @truetake/verify-aul verify-field --disclosure <path> --bundle <path> (--candidate <VAL> | --candidate-file <path>) [options]
  *
  * Or after install:
@@ -19,6 +19,10 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
+import { decodeSolanaAddress } from '../solana.js';
+import type { SigningKey } from '../types.js';
+
+import { parseSigningKeysFile } from './signing-keys-file.js';
 import { runBundleCommand } from './verify-bundle.js';
 import { runProofCommand } from './verify-proof.js';
 import { runVerifyFieldCommand } from './verify-field.js';
@@ -65,6 +69,9 @@ interface ParsedArgs {
   subcommand: string | null;
   filePath: string | null;
   trustAnchorsPath: string | null;
+  signingKeysPath: string | null;
+  /** Raw `--solana-anchor-wallets` value: comma-separated base58 addresses. */
+  solanaAnchorWallets: string | null;
   solanaRpcUrl: string | null;
   /** verify-field: path to disclosure JSON. */
   disclosurePath: string | null;
@@ -86,6 +93,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     subcommand: null,
     filePath: null,
     trustAnchorsPath: null,
+    signingKeysPath: null,
+    solanaAnchorWallets: null,
     solanaRpcUrl: null,
     disclosurePath: null,
     bundlePath: null,
@@ -138,6 +147,30 @@ function parseArgs(argv: string[]): ParsedArgs {
       i += 2;
     } else if (arg.startsWith('--trust-anchors=')) {
       result.trustAnchorsPath = arg.slice('--trust-anchors='.length);
+      i++;
+    } else if (arg === '--signing-keys') {
+      const next = argv[i + 1];
+      if (next === undefined) {
+        process.stderr.write('Error: --signing-keys requires a path argument\n');
+        process.exit(2);
+      }
+      result.signingKeysPath = next;
+      i += 2;
+    } else if (arg.startsWith('--signing-keys=')) {
+      result.signingKeysPath = arg.slice('--signing-keys='.length);
+      i++;
+    } else if (arg === '--solana-anchor-wallets') {
+      const next = argv[i + 1];
+      if (next === undefined) {
+        process.stderr.write(
+          'Error: --solana-anchor-wallets requires a comma-separated list of addresses\n',
+        );
+        process.exit(2);
+      }
+      result.solanaAnchorWallets = next;
+      i += 2;
+    } else if (arg.startsWith('--solana-anchor-wallets=')) {
+      result.solanaAnchorWallets = arg.slice('--solana-anchor-wallets='.length);
       i++;
     } else if (arg === '--solana-rpc') {
       const next = argv[i + 1];
@@ -220,13 +253,33 @@ Usage:
 
 Subcommands:
   bundle <file.json>       Verify a Tier 2 bundle (event + server signature + anchors)
-  proof  <file.json>       Verify a Tier 1 proof (anchors only, no event/signature)
+  proof  <file.json>       Verify a Tier 1 proof (server signature + anchors, no event)
   verify-field             Verify a single-field Merkle disclosure (spec §10)
                            against its companion bundle
 
 Options:
   --trust-anchors <path>   Path to PEM file with additional trust anchor certs
                            (additive to bundled anchors; may contain multiple certs)
+  --signing-keys <path>    Path to JSON file with additional ledger signing keys to
+                           trust, on top of the pinned TrueTake production keys.
+                           Either an array of { public_key_base64url, not_before?,
+                           not_after? } or a JWK Set saved from an environment's
+                           /.well-known/ledger-public-key.json (rejected if any key
+                           in it has a status other than active: list a retired
+                           key in the array format with a not_after). Dates are
+                           RFC 3339 with Z or a numeric offset. A bundle signed by
+                           one of these keys can PASS: only use keys from a source
+                           you trust, never keys taken from the bundle itself.
+  --solana-anchor-wallets <addr[,addr...]>
+                           Solana wallets (base58 addresses, comma-separated) that
+                           anchor for the ledger whose keys --signing-keys names.
+                           Only affects a bundle verified by one of those keys: its
+                           Solana anchor must then be signed by one of these
+                           wallets, and it needs such an anchor to PASS (otherwise
+                           PARTIAL at best). Without this flag the sender of such a
+                           bundle's Solana anchor is not checked. Bundles signed by
+                           a pinned production key are always held to the pinned
+                           TrueTake wallet.
   --solana-rpc <url>       Override the Solana RPC endpoint
   --json                   Output machine-parseable JSON to stdout
   --verbose                Include full details for each check (no truncation)
@@ -250,6 +303,9 @@ Examples:
   verify-aul bundle ./verification-evt_123.json --json | jq .verdict
   verify-aul bundle ./bundle.json --trust-anchors ./my-ca.pem --verbose
   verify-aul proof ./proof.json --solana-rpc https://api.devnet.solana.com
+  verify-aul bundle ./staging-bundle.json --signing-keys ./staging-ledger-keys.json
+  verify-aul bundle ./staging-bundle.json --signing-keys ./staging-ledger-keys.json \\
+                    --solana-anchor-wallets <staging-wallet-address>
   verify-aul verify-field --bundle ./b.json --disclosure ./d.json --candidate alice@example.com
   verify-aul verify-field --bundle ./b.json --disclosure ./d.json --candidate-file ./candidate.txt
 `.trim();
@@ -323,6 +379,41 @@ async function main(): Promise<void> {
     trustAnchorsDer = ders;
   }
 
+  // Load additional signing keys if specified
+  let signingKeys: SigningKey[] | undefined;
+  if (args.signingKeysPath) {
+    let text: string;
+    try {
+      text = await readFile(resolve(args.signingKeysPath), 'utf-8');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`Error: could not read signing keys file: ${msg}\n`);
+      process.exit(2);
+    }
+    try {
+      signingKeys = parseSigningKeysFile(text);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`Error: ${msg} (${args.signingKeysPath})\n`);
+      process.exit(2);
+    }
+  }
+
+  // Parse the anchoring wallets of the supplied keys' ledger, if specified
+  let solanaAnchorWallets: string[] | undefined;
+  if (args.solanaAnchorWallets !== null) {
+    solanaAnchorWallets = args.solanaAnchorWallets.split(',').map((address) => address.trim());
+    for (const address of solanaAnchorWallets) {
+      if (decodeSolanaAddress(address) === null) {
+        process.stderr.write(
+          `Error: --solana-anchor-wallets: ${JSON.stringify(address)} is not a Solana address ` +
+            '(base58, decoding to 32 bytes). Expected <addr[,addr...]>\n',
+        );
+        process.exit(2);
+      }
+    }
+  }
+
   if (args.subcommand === 'verify-field') {
     if (!args.disclosurePath) {
       process.stderr.write(
@@ -342,6 +433,8 @@ async function main(): Promise<void> {
       candidate: args.candidate,
       candidateFile: args.candidateFile,
       trustAnchorsDer,
+      signingKeys,
+      solanaAnchorWallets,
       solanaRpcUrl: args.solanaRpcUrl ?? undefined,
       json: args.json,
       verbose: args.verbose,
@@ -352,6 +445,8 @@ async function main(): Promise<void> {
   const commonOpts = {
     filePath: args.filePath!,
     trustAnchorsDer,
+    signingKeys,
+    solanaAnchorWallets,
     solanaRpcUrl: args.solanaRpcUrl ?? undefined,
     json: args.json,
     verbose: args.verbose,

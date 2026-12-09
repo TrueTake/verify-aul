@@ -9,9 +9,14 @@
 # onboarding.
 
 # Security-sensitive: trust-anchor pins. Any PEM or fingerprint change must be
-# read carefully against the CA authoritative public materials.
+# read carefully against the CA authoritative public materials, and any change
+# to signing-keys.ts (the issuer trust root) against the KMS public key.
 /src/trust-anchors/       @davecowart
 /src/core.ts              @davecowart
+/src/signing-keys.ts      @davecowart
+/src/tsa.ts               @davecowart
+/src/ed25519.ts           @davecowart
+/src/solana.ts            @davecowart
 
 # CI + release automation.
 /.github/                 @davecowart

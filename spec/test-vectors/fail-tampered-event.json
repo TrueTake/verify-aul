@@ -6,12 +6,12 @@
     "foo": "TAMPERED",
     "timestamp": "2026-04-17T00:00:00.000Z"
   },
-  "server_signature": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-  "signing_key_id": "AAAAAAAAAAAAAAAA",
+  "server_signature": "38bc100665ac7fd7812ad6515adb050d6c3113721077ee981862f576e7edc23230468b675e0434bfe4ee1ac03a0c771cd647f5b9e4e361782784d4c6b91d4f05",
+  "signing_key_id": "i49Lt9OxooyeuOyg",
   "signing_keys": [
     {
-      "fingerprint": "AAAAAAAAAAAAAAAA",
-      "public_key_base64url": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "fingerprint": "i49Lt9OxooyeuOyg",
+      "public_key_base64url": "iPnddOPSNoAsOLvYOaPMHVoQmNiem2_GntTyXFC2kWE",
       "status": "active"
     }
   ]
