@@ -22,8 +22,27 @@ vi.mock('../core.js', () => ({
   verifyBundle: vi.fn(),
 }));
 
+import * as ed25519 from '@noble/ed25519';
+import { sha256 } from '@noble/hashes/sha2.js';
+
+import {
+  FIXTURES_ACTIVE_KEY_ID,
+  FIXTURES_SIGNING_KEYS,
+  FIXTURES_SIGNING_SEED_LABELS,
+} from '../../spec/fixtures-trust-anchors/signing-keys.js';
+import {
+  MOCK_FEE_PAYER,
+  TRUETAKE_MAINNET_WALLET,
+  eventHashFor,
+  mockSolanaAnchor,
+  mockSolanaRpc,
+  signBundle,
+  singleLeafRoot,
+  withFetch,
+  type TestKey,
+} from '../__test-utils__/signed-bundles.js';
 import { verifyBundle } from '../core.js';
-import type { VerificationResult } from '../types.js';
+import type { SigningKey, VerificationResult } from '../types.js';
 import { buildReport, runVerifyFieldCommand } from './verify-field.js';
 
 // ---------------------------------------------------------------------------
@@ -183,6 +202,9 @@ describe('buildReport pass invariant (spec §10.8 step 7 — direct unit test)',
 describe('verify-field CLI', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Reset, not just clear: some tests install the real verifier as the
+    // mock's implementation, which must not leak into the next.
+    vi.mocked(verifyBundle).mockReset();
   });
 
   afterEach(() => {
@@ -835,6 +857,154 @@ describe('verify-field CLI', () => {
       expect(result.exitCode).toBe(1);
       expect(JSON.parse(result.stdout).reason).toMatch(/event_hash/);
       await rm(dir, { recursive: true });
+    });
+  });
+
+  describe('--signing-keys / --solana-anchor-wallets', () => {
+    it('passes signingKeys and solanaAnchorWallets to verifyBundle', async () => {
+      vi.mocked(verifyBundle).mockResolvedValue(PASS_BUNDLE_RESULT);
+      const { bundle, disclosure, candidate } = makePassFixtures();
+      const { bundlePath, disclosurePath, dir } = await writeFixtures(bundle, disclosure);
+
+      await captureRun(() =>
+        runVerifyFieldCommand({
+          bundlePath,
+          disclosurePath,
+          candidate,
+          candidateFile: null,
+          signingKeys: FIXTURES_SIGNING_KEYS,
+          solanaAnchorWallets: [MOCK_FEE_PAYER],
+          json: true,
+          verbose: false,
+        }),
+      );
+
+      expect(vi.mocked(verifyBundle)).toHaveBeenCalledWith(expect.any(Object), {
+        signingKeys: FIXTURES_SIGNING_KEYS,
+        solanaAnchorWallets: [MOCK_FEE_PAYER],
+      });
+      await rm(dir, { recursive: true });
+    });
+
+    // The real verifier. No reference vector carries `event.metadata.event_root`,
+    // so the bundle is built here: signed by the fixtures active key (its seed
+    // is public), anchored by a mock Solana transaction.
+    describe('with the real verifier, on a fixtures-signed bundle', () => {
+      async function fixturesSignedPair() {
+        const privateKey = sha256(new TextEncoder().encode(FIXTURES_SIGNING_SEED_LABELS.active));
+        const fixturesKey: TestKey = {
+          privateKey,
+          publicKey: await ed25519.getPublicKeyAsync(privateKey),
+          publicKeyBase64Url: FIXTURES_SIGNING_KEYS[0]!.publicKeyBase64Url,
+          keyId: FIXTURES_ACTIVE_KEY_ID,
+        };
+
+        const salt = new Uint8Array(16).fill(0x77);
+        const eventRoot = computeLeafHash('approver.email', 'alice@example.com', salt);
+        const event = {
+          deal_id: 'deal-test',
+          event_type: 'APPROVE_DELIVERABLE',
+          metadata: { event_root: eventRoot, encoding_version: 'v1' },
+        };
+        const eventHash = eventHashFor(event);
+        const root = singleLeafRoot(eventHash);
+        const tx = { memo: root };
+        const bundle = await signBundle(
+          {
+            bundle_schema_version: 1,
+            status: 'confirmed',
+            event_hash: eventHash,
+            event,
+            merkle_proof: { leaf_index: 0, siblings: [], root },
+            anchors: [mockSolanaAnchor(tx)],
+            partial_anchors_reason: [],
+          },
+          fixturesKey,
+          { embedKey: true },
+        );
+        const disclosure = {
+          field_path: 'approver.email',
+          salt: Buffer.from(salt).toString('base64url'),
+          merkle_path: [],
+          root: eventRoot,
+          event_hash: eventHash,
+        };
+        return { ...(await writeFixtures(bundle, disclosure)), tx };
+      }
+
+      async function runReal(
+        pair: Awaited<ReturnType<typeof fixturesSignedPair>>,
+        opts: { signingKeys?: SigningKey[]; solanaAnchorWallets?: string[] },
+      ) {
+        const actual = await vi.importActual<typeof import('../core.js')>('../core.js');
+        vi.mocked(verifyBundle).mockImplementation(actual.verifyBundle);
+        const captured = await withFetch(mockSolanaRpc({ tx: pair.tx }), () =>
+          captureRun(() =>
+            runVerifyFieldCommand({
+              bundlePath: pair.bundlePath,
+              disclosurePath: pair.disclosurePath,
+              candidate: 'Alice@Example.com',
+              candidateFile: null,
+              ...opts,
+              json: true,
+              verbose: false,
+            }),
+          ),
+        );
+        // The verify-field report carries the bundle verdict but not the
+        // bundle's checks; read those from what verifyBundle returned.
+        const bundleResult = (await vi.mocked(verifyBundle).mock.results.at(-1)!
+          .value) as VerificationResult;
+        return { ...captured, report: JSON.parse(captured.stdout), bundleResult };
+      }
+
+      const failedChecks = (result: VerificationResult) =>
+        result.checks.filter((c) => c.status === 'fail').map((c) => c.check);
+
+      it('passes when the fixtures keys are forwarded', async () => {
+        const pair = await fixturesSignedPair();
+        const run = await runReal(pair, { signingKeys: FIXTURES_SIGNING_KEYS });
+        expect(run.exitCode).toBe(0);
+        expect(run.report.verdict).toBe('pass');
+        expect(run.report.bundle_verdict).toBe('pass');
+        expect(run.bundleResult.checks).toContainEqual(
+          expect.objectContaining({ check: 'server_signature', status: 'pass' }),
+        );
+        await rm(pair.dir, { recursive: true });
+      });
+
+      it('fails on server_signature without them', async () => {
+        const pair = await fixturesSignedPair();
+        const run = await runReal(pair, {});
+        expect(run.exitCode).toBe(1);
+        expect(run.report.verdict).toBe('error');
+        expect(run.report.bundle_verdict).toBe('fail');
+        expect(run.report.reason).toBe('bundle verification did not pass');
+        expect(failedChecks(run.bundleResult)).toContain('server_signature');
+        await rm(pair.dir, { recursive: true });
+      });
+
+      it('holds the bundle to the forwarded anchoring wallets', async () => {
+        const pair = await fixturesSignedPair();
+
+        const right = await runReal(pair, {
+          signingKeys: FIXTURES_SIGNING_KEYS,
+          solanaAnchorWallets: [MOCK_FEE_PAYER],
+        });
+        expect(right.report.verdict).toBe('pass');
+        expect(right.bundleResult.checks.find((c) => c.check === 'anchor:solana')?.details).toContain(
+          'trusted anchoring wallet',
+        );
+
+        const wrong = await runReal(pair, {
+          signingKeys: FIXTURES_SIGNING_KEYS,
+          solanaAnchorWallets: [TRUETAKE_MAINNET_WALLET],
+        });
+        expect(wrong.exitCode).toBe(1);
+        expect(wrong.report.bundle_verdict).toBe('fail');
+        expect(failedChecks(wrong.bundleResult)).toEqual(['anchor:solana']);
+        await rm(pair.dir, { recursive: true });
+      });
     });
   });
 

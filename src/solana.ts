@@ -46,8 +46,14 @@ const DEFAULT_RPC_BY_CLUSTER: Record<string, string> = {
 /**
  * Programs an anchor's memo instruction may be addressed to.
  *
- *   - `Memo4c2p…` — the program TrueTake's ledger anchors through.
- *   - `MemoSq4g…` — SPL Memo v2.
+ * Both are programs TrueTake's ledger has anchored through on mainnet, so both
+ * must stay allowed: removing either fails every anchor sent through it.
+ *
+ *   - `MemoSq4g…` — used by TrueTake's anchors from 2026-04-16 through
+ *     2026-06-26.
+ *   - `Memo4c2p…` — used by TrueTake's anchors from 2026-12-03 on.
+ *
+ * (Date ranges read from TrueTake's on-chain mainnet anchors, 2026-12-09.)
  *
  * Membership here says where to look for the memo instruction. It does not
  * authenticate the sender, and the check does not depend on what the program
@@ -89,8 +95,21 @@ export interface SolanaVerifyResult {
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
-/** Decode a base58 (Bitcoin alphabet) string. Returns null on an invalid character. */
+/** Longest base58 encoding of a 64-byte transaction signature. */
+export const MAX_BASE58_SIGNATURE_LENGTH = 88;
+/** Longest base58 encoding of a 32-byte address. */
+export const MAX_BASE58_ADDRESS_LENGTH = 44;
+
+/**
+ * Decode a base58 (Bitcoin alphabet) string. Returns null on an invalid
+ * character, and on any input longer than a transaction signature
+ * (`MAX_BASE58_SIGNATURE_LENGTH`): decoding is quadratic in the input length
+ * and the input is often bundle-controlled, so nothing longer than the
+ * longest thing this package decodes is ever worked on. The cap is here, not
+ * at the call sites, so no caller can forget it.
+ */
 export function base58Decode(text: string): Uint8Array | null {
+  if (text.length > MAX_BASE58_SIGNATURE_LENGTH) return null;
   let value = 0n;
   for (const char of text) {
     const digit = BASE58_ALPHABET.indexOf(char);
@@ -107,6 +126,17 @@ export function base58Decode(text: string): Uint8Array | null {
     bytes.unshift(0);
   }
   return Uint8Array.from(bytes);
+}
+
+/**
+ * Decode a base58 Solana address (a 32-byte Ed25519 public key). Returns null
+ * for anything else, including a string longer than an address can be —
+ * rejected before any decoding work.
+ */
+export function decodeSolanaAddress(text: unknown): Uint8Array | null {
+  if (typeof text !== 'string' || text.length > MAX_BASE58_ADDRESS_LENGTH) return null;
+  const bytes = base58Decode(text);
+  return bytes !== null && bytes.length === 32 ? bytes : null;
 }
 
 /** Encode bytes as base58 (Bitcoin alphabet). */

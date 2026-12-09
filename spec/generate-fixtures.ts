@@ -75,6 +75,7 @@ function leafHash(eventHash: string): string {
 }
 
 /** Compute the Merkle root for a single-leaf tree. */
+// Deliberately not imported from src/: the fixtures stay an independent check on the verifier.
 function singleLeafRoot(eventHash: string): string {
   return leafHash(eventHash);
 }
@@ -107,6 +108,7 @@ async function fixturesKey(name: FixturesKeyName): Promise<FixturesKey> {
   const privateKey = sha256(new TextEncoder().encode(FIXTURES_SIGNING_SEED_LABELS[name]));
   const publicKey = await ed25519.getPublicKeyAsync(privateKey);
   // Matches `computeFingerprint` in the platform: base64url(SHA-256(publicKey))[:16].
+  // Deliberately not `signingKeyId` from src/: the fixtures stay an independent check on the verifier.
   const keyId = toBase64Url(sha256(publicKey)).slice(0, 16);
   const publicKeyBase64Url = toBase64Url(publicKey);
 

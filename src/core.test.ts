@@ -17,10 +17,10 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
-import { verifyBundle } from './core.js';
-import { resolvePinnedSigningKeys, signingKeyId } from './signing-keys.js';
-import { SIGNING_KEYS } from './trust-anchors/signing-keys.js';
-import type { VerificationBundle, VerifyOptions } from './types.js';
+import { buildResult, verifyBundle } from './core.js';
+import { parseInstant, resolvePinnedSigningKeys, signingKeyId } from './signing-keys.js';
+import { SIGNING_KEYS, type PinnedSigningKey } from './trust-anchors/signing-keys.js';
+import type { Check, VerificationBundle, VerifyOptions } from './types.js';
 import {
   asSigningKey,
   eventHashFor,
@@ -362,6 +362,68 @@ describe('pinned signing keys', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Signing-key window parsing — strict RFC 3339, the same on every machine
+// ---------------------------------------------------------------------------
+
+describe('signing-key window parsing', () => {
+  it.each([
+    ['Z', '2026-01-01T00:00:00Z', Date.UTC(2026, 0, 1)],
+    ['fractional seconds', '2026-01-01T00:00:00.250Z', Date.UTC(2026, 0, 1) + 250],
+    ['a positive offset', '2026-01-01T02:00:00+02:00', Date.UTC(2026, 0, 1)],
+    ['a negative offset', '2025-12-31T19:00:00-05:00', Date.UTC(2026, 0, 1)],
+    ['a leap day', '2028-02-29T00:00:00Z', Date.UTC(2028, 1, 29)],
+  ])('accepts an instant with %s', (_label, text, expected) => {
+    expect(parseInstant(text, 'x')).toBe(expected);
+  });
+
+  it.each([
+    ['no timezone (would be read in the local zone)', '2026-01-01T00:00:00'],
+    ['a date only', '2026-01-01'],
+    ['a space instead of T', '2026-01-01 00:00:00Z'],
+    ['an offset without a colon', '2026-01-01T00:00:00+0200'],
+    ['a lowercase z', '2026-01-01T00:00:00z'],
+    ['a non-ISO date', 'Jan 1, 2026 00:00:00 GMT'],
+    ['a word', 'yesterday'],
+    ['an empty string', ''],
+    ['a day that does not exist', '2026-02-30T00:00:00Z'],
+    ['month 13', '2026-13-01T00:00:00Z'],
+    ['hour 24', '2026-01-01T24:00:00Z'],
+    ['a number', 1767225600000],
+    ['null', null],
+  ])('rejects %s', (_label, value) => {
+    expect(() => parseInstant(value, 'the window')).toThrow(/the window is not an RFC 3339 instant/);
+  });
+
+  it('a caller-supplied key with a malformed window is a caller error', async () => {
+    for (const window of [{ notBefore: '2026-01-01T00:00:00' }, { notAfter: 'yesterday' }]) {
+      await expect(
+        verifyBundle(await makeTier1Bundle(), { signingKeys: [asSigningKey(LEDGER_KEY, window)] }),
+      ).rejects.toThrow(/RFC 3339 instant/);
+    }
+  });
+
+  it('treats a null notBefore on a caller-supplied key as absent, like a null notAfter', async () => {
+    const result = await run(await makeTier1Bundle(), mockSolanaRpc(ROOT_MEMO_TX), {
+      signingKeys: [asSigningKey(LEDGER_KEY, { notBefore: null, notAfter: null })],
+    });
+    expect(result.verdict).toBe('pass');
+    expect(checkOf(result, 'signing_key_validity')?.details).toContain('no validity window');
+  });
+
+  it('a pinned key still has to state notBefore', () => {
+    expect(() =>
+      resolvePinnedSigningKeys({
+        [LEDGER_KEY.keyId]: {
+          publicKeyBase64Url: LEDGER_KEY.publicKeyBase64Url,
+          notBefore: null,
+          notAfter: null,
+        } as unknown as PinnedSigningKey,
+      }),
+    ).toThrow(/notBefore is not an RFC 3339 instant/);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // signing_key_validity — the key's window vs. the CA-signed TSA time
 // ---------------------------------------------------------------------------
 
@@ -520,6 +582,56 @@ describe('empty anchors', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Malformed `anchors` — bundle-controlled, so it fails, never throws
+// ---------------------------------------------------------------------------
+
+describe('malformed anchors', () => {
+  const withAnchors = (anchors: unknown) =>
+    makeTier1Bundle({ anchors: anchors as VerificationBundle['anchors'] });
+
+  it('fails (does not throw) when anchors is null', async () => {
+    const result = await verifyBundle(await withAnchors(null), TRUSTED);
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'merkle_inclusion')).toMatchObject({
+      status: 'fail',
+      details: 'confirmed bundle is missing merkle_proof or anchors',
+    });
+  });
+
+  it.each([
+    ['an object', {}],
+    ['a string', 'solana'],
+    ['a number', 1],
+  ])('fails (does not throw) when anchors is %s', async (_label, anchors) => {
+    const result = await verifyBundle(await withAnchors(anchors), TRUSTED);
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'anchors')).toMatchObject({
+      status: 'fail',
+      details: 'no anchors present in confirmed bundle',
+    });
+  });
+
+  it.each([
+    ['null', null],
+    ['a string', 'x'],
+    ['a number', 7],
+  ])('records a failing anchor check for an anchor that is %s', async (_label, anchor) => {
+    const result = await verifyBundle(await withAnchors([anchor]), TRUSTED);
+    expect(result.verdict).toBe('fail');
+    expect(result.checks.filter((c) => c.check.startsWith('anchor:'))).toEqual([
+      { check: 'anchor:undefined', status: 'fail', details: 'anchor is not an object' },
+    ]);
+  });
+
+  it('a non-object anchor fails the bundle even next to a good one', async () => {
+    const result = await run(await withAnchors([SOLANA_ANCHOR, null]), mockSolanaRpc(ROOT_MEMO_TX));
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'anchor:solana')?.status).toBe('pass');
+    expect(checkOf(result, 'anchor:undefined')?.details).toBe('anchor is not an object');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Solana anchor
 // ---------------------------------------------------------------------------
 
@@ -640,6 +752,157 @@ describe('partial verdict', () => {
     delete bundle.server_signature;
     const result = await run(bundle, mockSolanaRpc(ROOT_MEMO_TX));
     expect(result.verdict).toBe('fail');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issuer anchor — `pass` needs a Solana anchor from a known anchoring wallet
+// ---------------------------------------------------------------------------
+
+describe('issuer anchor', () => {
+  // The pinned-key rule cannot be reached with a signed bundle in tests (no
+  // production private key exists outside KMS). A caller-supplied key WITH
+  // `solanaAnchorWallets` named is held to the same rule, against the named
+  // wallets instead of the pinned ones.
+  const WITH_WALLET: VerifyOptions = { ...TRUSTED, solanaAnchorWallets: [MOCK_FEE_PAYER] };
+
+  /** tier1-pass: real FreeTSA + DigiCert tokens, no Solana anchor. Re-signed by LEDGER_KEY. */
+  async function tsaOnlyBundle(): Promise<VerificationBundle> {
+    return signBundle(await loadVector('tier1-pass.json'), LEDGER_KEY);
+  }
+
+  it('caps the verdict at partial when no Solana anchor from a known wallet is present', async () => {
+    const result = await verifyBundle(await tsaOnlyBundle(), WITH_WALLET);
+    expect(result.verdict).toBe('partial');
+    // Nothing failed: every check that ran passed. The cap is not a failure.
+    expect(result.checks.filter((c) => c.status === 'fail')).toEqual([]);
+    expect(checkOf(result, 'anchor:tsa_freetsa')?.status).toBe('pass');
+    expect(checkOf(result, 'anchor:tsa_digicert')?.status).toBe('pass');
+    expect(checkOf(result, 'issuer_anchor')).toMatchObject({
+      status: 'skip',
+      details: expect.stringContaining("not tied to the ledger's anchoring wallet"),
+    });
+  });
+
+  it('passes once the bundle also carries a Solana anchor from a named wallet', async () => {
+    const bundle = await tsaOnlyBundle();
+    const root = bundle.merkle_proof!.root;
+    bundle.anchors = [...bundle.anchors!, mockSolanaAnchor({ memo: root })];
+    const result = await run(bundle, mockSolanaRpc({ tx: { memo: root } }), WITH_WALLET);
+    expect(result.verdict).toBe('pass');
+    expect(checkOf(result, 'anchor:solana')?.details).toContain('trusted anchoring wallet');
+    expect(checkOf(result, 'issuer_anchor')).toBeUndefined();
+  });
+
+  it('a Solana-only bundle from a named wallet passes', async () => {
+    const result = await run(await makeTier1Bundle(), mockSolanaRpc(ROOT_MEMO_TX), WITH_WALLET);
+    expect(result.verdict).toBe('pass');
+    expect(checkOf(result, 'issuer_anchor')).toBeUndefined();
+  });
+
+  it('a Solana anchor from any other wallet fails; it does not merely cap', async () => {
+    const result = await run(await makeTier1Bundle(), mockSolanaRpc(ROOT_MEMO_TX), {
+      ...TRUSTED,
+      solanaAnchorWallets: ['SomeoneE1se11111111111111111111111111111111'],
+    });
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'issuer_anchor')).toBeUndefined();
+  });
+
+  it('unchanged: a caller-supplied key with NO wallets named needs no Solana anchor to pass', async () => {
+    const result = await verifyBundle(await tsaOnlyBundle(), TRUSTED);
+    expect(result.verdict).toBe('pass');
+    expect(checkOf(result, 'issuer_anchor')).toBeUndefined();
+  });
+
+  it('is recorded alongside partial_anchors_reason', async () => {
+    const bundle = { ...(await tsaOnlyBundle()), partial_anchors_reason: ['solana'] };
+    const result = await verifyBundle(bundle, WITH_WALLET);
+    expect(result.verdict).toBe('partial');
+    expect(checkOf(result, 'issuer_anchor')?.status).toBe('skip');
+  });
+
+  it('does not turn a failing bundle into partial', async () => {
+    const bundle = await tsaOnlyBundle();
+    bundle.merkle_proof = { ...bundle.merkle_proof!, root: 'f'.repeat(64) };
+    const result = await verifyBundle(bundle, WITH_WALLET);
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'issuer_anchor')).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The verdict guard, in isolation
+// ---------------------------------------------------------------------------
+
+describe('buildResult (where the verdict is formed)', () => {
+  // `verifyBundle` records a `server_signature` result before it forms any
+  // verdict, and returns `fail` itself when a check failed, so no bundle
+  // reaches these guards on its own. They are exercised directly.
+  const SIGNED: Check = { check: 'server_signature', status: 'pass' };
+  const OTHER: Check = { check: 'merkle_inclusion', status: 'pass' };
+
+  it.each(['pass', 'partial'] as const)(
+    'turns %s into fail when no server_signature check was recorded, and records why',
+    (verdict) => {
+      const result = buildResult(verdict, [OTHER], 'rpc');
+      expect(result.verdict).toBe('fail');
+      expect(result.checks).toEqual([
+        OTHER,
+        { check: 'server_signature', status: 'fail', details: 'no verified server signature' },
+      ]);
+      expect(result.rpc_endpoint_used).toBe('rpc');
+    },
+  );
+
+  it.each(['pass', 'partial'] as const)(
+    'turns %s into fail when the recorded server_signature check did not pass',
+    (verdict) => {
+      for (const status of ['fail', 'skip'] as const) {
+        const checks: Check[] = [{ check: 'server_signature', status }, OTHER];
+        const result = buildResult(verdict, checks, '');
+        expect(result.verdict).toBe('fail');
+        // The existing record stands; a second one is not added.
+        expect(result.checks.filter((c) => c.check === 'server_signature')).toHaveLength(1);
+      }
+    },
+  );
+
+  it.each(['pass', 'partial'] as const)(
+    'turns %s into fail when any check failed, even with a passing signature',
+    (verdict) => {
+      const failed: Check = { check: 'anchor:solana', status: 'fail' };
+      expect(buildResult(verdict, [SIGNED, failed], '').verdict).toBe('fail');
+    },
+  );
+
+  it('a passing check under another name does not count as the signature', () => {
+    const lookalike: Check = { check: 'server_signature_v2', status: 'pass' };
+    expect(buildResult('pass', [lookalike], '').verdict).toBe('fail');
+  });
+
+  it('leaves a sound verdict alone', () => {
+    expect(buildResult('pass', [SIGNED, OTHER], '')).toEqual({
+      verdict: 'pass',
+      checks: [SIGNED, OTHER],
+      rpc_endpoint_used: '',
+    });
+    expect(buildResult('partial', [SIGNED], '').verdict).toBe('partial');
+    expect(buildResult('fail', [SIGNED], '').verdict).toBe('fail');
+  });
+
+  it('caps pass at partial, with an issuer_anchor record, when the issuer anchor is missing', () => {
+    const result = buildResult('pass', [SIGNED, OTHER], '', true);
+    expect(result.verdict).toBe('partial');
+    expect(result.checks.at(-1)).toMatchObject({ check: 'issuer_anchor', status: 'skip' });
+    expect(result.checks.some((c) => c.status === 'fail')).toBe(false);
+  });
+
+  it('a missing issuer anchor never rescues or disguises a fail', () => {
+    const unsigned = buildResult('pass', [OTHER], '', true);
+    expect(unsigned.verdict).toBe('fail');
+    expect(unsigned.checks.some((c) => c.check === 'issuer_anchor')).toBe(false);
+    expect(buildResult('fail', [SIGNED], '', true).checks).toEqual([SIGNED]);
   });
 });
 

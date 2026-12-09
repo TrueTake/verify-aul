@@ -12,6 +12,7 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import canonicalize from 'canonicalize';
 import { vi } from 'vitest';
 
+import { signingKeyId } from '../signing-keys.js';
 import { base58Decode, base58Encode } from '../solana.js';
 import type { SigningKey, VerificationBundle } from '../types.js';
 
@@ -35,7 +36,7 @@ export async function testKey(label: string): Promise<TestKey> {
     privateKey,
     publicKey,
     publicKeyBase64Url: Buffer.from(publicKey).toString('base64url'),
-    keyId: Buffer.from(sha256(publicKey)).toString('base64url').slice(0, 16),
+    keyId: signingKeyId(publicKey),
   };
 }
 
@@ -52,7 +53,11 @@ export function eventHashFor(event: Record<string, unknown>): string {
   return bytesToHex(sha256(new TextEncoder().encode(canonicalize(event)!)));
 }
 
-/** RFC 6962 single-leaf root: SHA-256(0x00 || event_hash bytes). */
+/**
+ * RFC 6962 single-leaf root: SHA-256(0x00 || event_hash bytes).
+ * Deliberately not imported from `../merkle.js`: tests check the verifier
+ * against an independent derivation.
+ */
 export function singleLeafRoot(eventHash: string): string {
   return bytesToHex(sha256(new Uint8Array([0x00, ...hexToBytes(eventHash)])));
 }
@@ -93,8 +98,9 @@ export async function signBundle<B extends VerificationBundle>(
 // Solana JSON-RPC mock
 // ---------------------------------------------------------------------------
 
-/** The program TrueTake's ledger anchors through. */
+/** The program TrueTake's ledger anchors through today (mainnet anchors from 2026-12-03 on). */
 export const TRUETAKE_MEMO_PROGRAM = 'Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH';
+/** SPL Memo v2 — which TrueTake's mainnet anchors also went through, 2026-04-16 to 2026-06-26. */
 export const SPL_MEMO_PROGRAM = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
 /** TrueTake's pinned mainnet anchoring wallet (public address). */
 export const TRUETAKE_MAINNET_WALLET = '9HMQ9a8UJ7UQz99rjAkC57R31VenLNkktMTqy5DgP11o';

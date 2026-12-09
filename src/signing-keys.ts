@@ -29,11 +29,54 @@ export function signingKeyId(publicKey: Uint8Array): string {
   return bytesToBase64url(sha256(publicKey)).slice(0, 16);
 }
 
-function parseInstant(value: string, what: string): number {
-  const ms = Date.parse(value);
-  if (typeof value !== 'string' || Number.isNaN(ms)) {
-    throw new Error(`[verify-aul] ${what} is not a valid ISO 8601 instant: ${String(value)}`);
+const RFC3339_INSTANT =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+
+/**
+ * Parse a strict RFC 3339 instant (`2026-01-01T00:00:00Z`,
+ * `2026-01-01T00:00:00.000+02:00`) to epoch milliseconds. Throws on anything
+ * else.
+ *
+ * A `Z` or numeric offset is required. `Date.parse` alone also accepts
+ * timezone-less and non-ISO strings and reads them in the machine's local
+ * timezone, so the same key window would differ from one verifier to the next.
+ */
+export function parseInstant(value: unknown, what: string): number {
+  const invalid = (): Error =>
+    new Error(
+      `[verify-aul] ${what} is not an RFC 3339 instant with 'Z' or a numeric offset ` +
+        `(for example 2026-01-01T00:00:00Z): ${String(value)}`,
+    );
+  if (typeof value !== 'string') throw invalid();
+  const match = RFC3339_INSTANT.exec(value);
+  if (!match) throw invalid();
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number) as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const offsetHour = match[7] === undefined ? 0 : Number(match[7]);
+  const offsetMinute = match[8] === undefined ? 0 : Number(match[8]);
+  // Days in the month; day 0 of the next month is the last day of this one.
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    offsetHour > 23 ||
+    offsetMinute > 59
+  ) {
+    throw invalid();
   }
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) throw invalid();
   return ms;
 }
 
@@ -97,8 +140,10 @@ export function resolveTrustedSigningKeys(
     const key: TrustedSigningKey = {
       keyId,
       publicKey,
+      // Unlike a pinned key, a caller-supplied key may leave either bound out;
+      // `null` and absent both mean "no bound".
       notBefore:
-        supplied.notBefore === undefined
+        supplied.notBefore === undefined || supplied.notBefore === null
           ? null
           : parseInstant(supplied.notBefore, `signingKeys entry ${keyId} notBefore`),
       notAfter:

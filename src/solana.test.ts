@@ -25,9 +25,12 @@ import {
   type MockSolanaTx,
 } from './__test-utils__/signed-bundles.js';
 import {
+  MAX_BASE58_ADDRESS_LENGTH,
+  MAX_BASE58_SIGNATURE_LENGTH,
   base58Decode,
   base58Encode,
   checkSolanaAnchorTransaction,
+  decodeSolanaAddress,
   parseSolanaTransaction,
   verifySolanaMemo,
 } from './solana.js';
@@ -79,6 +82,66 @@ describe('base58', () => {
 
   it('returns null for characters outside the alphabet', () => {
     expect(base58Decode('0OIl')).toBeNull();
+  });
+});
+
+describe('base58 length caps (decoding is quadratic; the input is bundle-controlled)', () => {
+  // Decoding this without a cap is minutes of BigInt arithmetic.
+  const HUGE = '2'.repeat(2_000_000);
+
+  it('base58Decode refuses anything longer than a transaction signature, without decoding', () => {
+    expect(MAX_BASE58_SIGNATURE_LENGTH).toBe(88);
+    expect(base58Decode('2'.repeat(88))).not.toBeNull();
+    expect(base58Decode('2'.repeat(89))).toBeNull();
+    const started = performance.now();
+    expect(base58Decode(HUGE)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it('still decodes the longest real signature (64 bytes of 0xff is 88 characters)', () => {
+    const longest = base58Encode(new Uint8Array(64).fill(0xff));
+    expect(longest).toHaveLength(88);
+    expect(base58Decode(longest)).toEqual(new Uint8Array(64).fill(0xff));
+  });
+
+  it('checkSolanaAnchorTransaction rejects an over-long signature before any work', async () => {
+    const { bytes, signature } = mockSolanaTransaction({ memo: ROOT });
+    for (const sig of [HUGE, `${signature}1`.padEnd(89, '1')]) {
+      const started = performance.now();
+      const result = await checkSolanaAnchorTransaction(bytes, sig, ROOT);
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(result).toEqual({
+        ok: false,
+        reason: 'anchor signature is not a base58 64-byte transaction signature',
+      });
+    }
+  });
+
+  it('verifySolanaMemo rejects an over-long signature without calling the RPC', async () => {
+    const fetchMock = mockSolanaRpc({ tx: { memo: ROOT } });
+    const started = performance.now();
+    const result = await withFetch(fetchMock, () => verifySolanaMemo(HUGE, 'mainnet-beta', ROOT));
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(result.verified).toBe(false);
+    expect(result.reason).toBe('anchor signature is not a base58 64-byte transaction signature');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('decodeSolanaAddress accepts 32-byte addresses only, and nothing over 44 characters', () => {
+    expect(MAX_BASE58_ADDRESS_LENGTH).toBe(44);
+    expect(decodeSolanaAddress(TRUETAKE_MAINNET_WALLET)?.length).toBe(32);
+    expect(decodeSolanaAddress('11111111111111111111111111111111')).toEqual(new Uint8Array(32));
+    // The longest address: 32 bytes of 0xff is 44 characters.
+    expect(decodeSolanaAddress(base58Encode(new Uint8Array(32).fill(0xff)))).not.toBeNull();
+
+    expect(decodeSolanaAddress('')).toBeNull();
+    expect(decodeSolanaAddress('1111')).toBeNull(); // 4 bytes
+    expect(decodeSolanaAddress('0OIl')).toBeNull(); // not base58
+    expect(decodeSolanaAddress(`${TRUETAKE_MAINNET_WALLET}1`)).toBeNull(); // 45 characters
+    expect(decodeSolanaAddress(mockSolanaTransaction({ memo: ROOT }).signature)).toBeNull(); // 64 bytes
+    expect(decodeSolanaAddress(HUGE)).toBeNull();
+    expect(decodeSolanaAddress(undefined)).toBeNull();
+    expect(decodeSolanaAddress(42)).toBeNull();
   });
 });
 

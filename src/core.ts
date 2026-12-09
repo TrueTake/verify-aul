@@ -12,7 +12,12 @@
  * signed by a ledger signing key this verifier trusts (pinned in
  * `trust-anchors/signing-keys.ts`, or supplied explicitly by the caller),
  * while that key was valid — and the hash is included in a Merkle root that
- * every anchor in the bundle attests to.
+ * every anchor in the bundle attests to, at least one of them a Solana
+ * anchor sent by one of the ledger's known anchoring wallets. The signature
+ * covers only the event hash; that anchor is what binds the Merkle root, the
+ * proof and the other anchors to the issuer. Without it the verdict is capped
+ * at `partial`. (Sole exception: a caller-supplied key with no
+ * `solanaAnchorWallets` named has no wallet set to be held to.)
  *
  * Tier 1 bundles (no `event` field) skip only the canonical-recompute check.
  * The Ed25519 signature check is mandatory for every bundle: it is the one
@@ -431,27 +436,39 @@ async function _verifyBundleInternal(
   // trusted clock available for the signing-key validity check.
   const verifiedTsaGenTimes: Date[] = [];
 
+  // Who may have sent a Solana anchor depends on whose ledger this is. A
+  // bundle signed by a caller-supplied key belongs to a ledger the caller
+  // vouched for, anchoring from wallets only the caller can name; if the
+  // caller named none, the sender goes unchecked. Anything else is held to
+  // the production wallets pinned in the package.
+  const callerWallets =
+    signingKey?.source === 'caller-supplied' ? options?.solanaAnchorWallets || undefined : undefined;
+  const senderUnchecked = signingKey?.source === 'caller-supplied' && callerWallets === undefined;
+  const solanaSenders = (cluster: string): ReadonlySet<string> | undefined =>
+    signingKey?.source === 'caller-supplied'
+      ? callerWallets && new Set(callerWallets)
+      : new Set(Object.hasOwn(SOLANA_ANCHOR_WALLETS, cluster) ? SOLANA_ANCHOR_WALLETS[cluster] : []);
+
+  // True once some Solana anchor passed with its sender checked against the
+  // ledger's known wallets. The server signature covers only the event hash,
+  // so this is the one thing that ties the bundle's Merkle root — and with
+  // it the proof and every other anchor — to the issuer.
+  let issuerAnchored = false;
+
   if (!Array.isArray(bundle.anchors) || bundle.anchors.length === 0) {
     fail('anchors', 'no anchors present in confirmed bundle');
   } else {
     const merkleRoot = bundle.merkle_proof.root;
-    // Who may have sent a Solana anchor depends on whose ledger this is. A
-    // bundle signed by a caller-supplied key belongs to a ledger the caller
-    // vouched for, anchoring from wallets only the caller can name. Anything
-    // else is held to the production wallets pinned in the package.
-    const solanaSenders = (cluster: string): ReadonlySet<string> | undefined =>
-      signingKey?.source === 'caller-supplied'
-        ? options?.solanaAnchorWallets && new Set(options.solanaAnchorWallets)
-        : new Set(Object.hasOwn(SOLANA_ANCHOR_WALLETS, cluster) ? SOLANA_ANCHOR_WALLETS[cluster] : []);
     const results = await Promise.all(
       bundle.anchors.map((anchor) =>
         verifyAnchor(anchor, merkleRoot, allTrustAnchors, solanaRpcOverride, solanaSenders),
       ),
     );
-    for (const { check, rpcUrlUsed: url, tsaGenTime } of results) {
+    for (const { check, rpcUrlUsed: url, tsaGenTime, senderChecked } of results) {
       checks.push(check);
       if (url !== undefined) rpcUrlUsed = url;
       if (check.status === 'pass' && tsaGenTime !== undefined) verifiedTsaGenTimes.push(tsaGenTime);
+      if (check.status === 'pass' && senderChecked === true) issuerAnchored = true;
     }
   }
 
@@ -468,12 +485,18 @@ async function _verifyBundleInternal(
     return buildResult('fail', checks, rpcUrlUsed);
   }
 
+  // `pass` needs a Solana anchor from one of the ledger's known wallets. The
+  // one case with no such requirement is the one where there is no wallet
+  // set to hold the anchor to: a caller-supplied key with no wallets named.
+  // `buildResult` applies the cap.
+  const issuerAnchorMissing = !senderUnchecked && !issuerAnchored;
+
   // partial = all checks passed, but bundle reported some providers terminal-failed
   if (Array.isArray(bundle.partial_anchors_reason) && bundle.partial_anchors_reason.length > 0) {
-    return buildResult('partial', checks, rpcUrlUsed);
+    return buildResult('partial', checks, rpcUrlUsed, issuerAnchorMissing);
   }
 
-  return buildResult('pass', checks, rpcUrlUsed);
+  return buildResult('pass', checks, rpcUrlUsed, issuerAnchorMissing);
 }
 
 // ---------------------------------------------------------------------------
@@ -486,7 +509,13 @@ async function verifyAnchor(
   trustAnchors: Uint8Array[],
   solanaRpcOverride: string | undefined,
   solanaSenders: (cluster: string) => ReadonlySet<string> | undefined,
-): Promise<{ check: Check; rpcUrlUsed?: string; tsaGenTime?: Date }> {
+): Promise<{
+  check: Check;
+  rpcUrlUsed?: string;
+  tsaGenTime?: Date;
+  /** Solana only: the fee payer was checked against a known wallet set. */
+  senderChecked?: boolean;
+}> {
   const checkName = `anchor:${String((anchor as { type?: unknown } | null)?.type)}`;
   if (anchor === null || typeof anchor !== 'object') {
     return { check: { check: checkName, status: 'fail', details: 'anchor is not an object' } };
@@ -523,6 +552,7 @@ async function verifyAnchor(
               details: `solana anchor not verified: ${result.reason ?? 'unknown reason'}`,
             },
         rpcUrlUsed: result.rpcUrlUsed,
+        senderChecked: result.verified && result.senderChecked === true,
       };
     } catch (err) {
       return {
@@ -579,6 +609,9 @@ async function verifyAnchor(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** Name of the record added when a verdict is capped for lack of an issuer-bound anchor. */
+const ISSUER_ANCHOR_CHECK = 'issuer_anchor';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX128_RE = /^[0-9a-f]{128}$/;
@@ -680,11 +713,23 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
  * record and no failing check. Every return path goes through here, so a
  * future refactor of the check sequence cannot silently drop the signature
  * requirement.
+ *
+ * It also applies the issuer-anchor cap: when `issuerAnchorMissing` is set —
+ * the bundle is held to a known anchoring-wallet set and no Solana anchor
+ * from one of those wallets passed — a verdict that would be `pass` becomes
+ * `partial`, and an `issuer_anchor` record (status `skip`, so it is not a
+ * failure) says why.
+ *
+ * Exported so tests can exercise the invariant directly: the check sequence
+ * always records a `server_signature` result before any verdict is formed,
+ * so no bundle can reach the guard on its own. Not part of the package's
+ * public API (`index.ts` does not re-export it).
  */
-function buildResult(
+export function buildResult(
   verdict: VerificationResult['verdict'],
   checks: Check[],
   rpcUrl: string,
+  issuerAnchorMissing = false,
 ): VerificationResult {
   if (verdict !== 'fail') {
     const signed = checks.some((c) => c.check === 'server_signature' && c.status === 'pass');
@@ -699,6 +744,17 @@ function buildResult(
       }
       verdict = 'fail';
     }
+  }
+  if (verdict !== 'fail' && issuerAnchorMissing) {
+    checks.push({
+      check: ISSUER_ANCHOR_CHECK,
+      status: 'skip',
+      details:
+        "no Solana anchor from the ledger's anchoring wallet: the anchoring in this bundle " +
+        "is not tied to the ledger's anchoring wallet, so it does not show the ledger " +
+        'published this Merkle root',
+    });
+    verdict = 'partial';
   }
   return { verdict, checks, rpc_endpoint_used: rpcUrl };
 }

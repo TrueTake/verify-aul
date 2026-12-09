@@ -12,6 +12,8 @@
  * Runs programmatically, not via grep.
  */
 
+import { decodeEd25519PublicKey } from '../src/ed25519.js';
+import { signingKeyId } from '../src/signing-keys.js';
 import { TRUST_ANCHOR_FINGERPRINTS } from '../src/trust-anchors/fingerprints.js';
 import { SIGNING_KEYS } from '../src/trust-anchors/signing-keys.js';
 import { TRUST_ANCHOR_FINGERPRINTS_FIXTURES } from '../spec/fixtures-trust-anchors/fingerprints.js';
@@ -64,11 +66,20 @@ function main(): number {
     FIXTURES_UNTRUSTED_PUBLIC_KEY,
     ...KNOWN_NON_PRODUCTION_SIGNING_KEYS,
   ];
-  const keyOverlap = fixturesKeys.filter((k) => prodKeys.has(k) || prodKeyIds.has(k));
+  const keyOverlap = fixturesKeys.filter((k) => prodKeys.has(k));
   failures += reportOverlap('Signing key', keyOverlap);
-  if (keyOverlap.length === 0) {
+
+  // Key ids, compared like with like: each fixtures / non-production key's
+  // 16-char id is derived from its public key and looked up among the ids the
+  // production keys are pinned under. A bundle selects its key by id, so a
+  // shared id would be a production pin a non-production key answers to.
+  const fixturesKeyIds = fixturesKeys.map((k) => signingKeyId(decodeEd25519PublicKey(k)));
+  const keyIdOverlap = fixturesKeyIds.filter((id) => prodKeyIds.has(id));
+  failures += reportOverlap('Signing key id', keyIdOverlap);
+
+  if (keyOverlap.length === 0 && keyIdOverlap.length === 0) {
     console.log(
-      `✓ Signing-key sets are disjoint (production: ${prodKeys.size}, fixtures + known non-production: ${fixturesKeys.length}).`,
+      `✓ Signing-key sets and key ids are disjoint (production: ${prodKeys.size}, fixtures + known non-production: ${fixturesKeys.length}).`,
     );
   }
 

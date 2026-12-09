@@ -16,3 +16,5 @@
 **Generation:** `npm run fixtures:generate` contacts FreeTSA and DigiCert and mints fresh tokens over this vector's Merkle root; the signing phase then signs `event_hash`. Both TSAs' certificates chain to CAs pinned in `src/trust-anchors/`, so the tokens verify against the same trust set an end user has bundled with the package.
 
 **Solana anchors are intentionally omitted.** Static vectors can't include real Solana transactions without devnet round-trips. The Solana code path is covered by unit tests under `src/core.test.ts` with mocked `fetch`.
+
+**Why this is still `pass` without a Solana anchor.** `pass` normally requires a Solana anchor sent by one of the ledger's known anchoring wallets (spec § 5, "issuer-bound anchor"). The fixtures keys are supplied with no anchoring wallets, which is the one case with no such requirement. Supply any anchoring wallet alongside the fixtures keys and this vector's verdict is `partial`, with an `issuer_anchor` record and no failing check (§ 7).

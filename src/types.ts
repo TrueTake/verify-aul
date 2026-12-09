@@ -146,9 +146,16 @@ export interface VerificationResult {
 export interface SigningKey {
   /** Raw 32-byte Ed25519 public key, unpadded base64url (43 chars). */
   publicKeyBase64Url: string;
-  /** Optional ISO 8601 lower bound on the anchor time of bundles this key signed. */
-  notBefore?: string;
-  /** Optional ISO 8601 upper bound (set for a retired key); `null`/absent = still active. */
+  /**
+   * Optional lower bound on the anchor time of bundles this key signed: an
+   * RFC 3339 instant with `Z` or a numeric offset (`2026-01-01T00:00:00Z`).
+   * `null`/absent = no lower bound.
+   */
+  notBefore?: string | null;
+  /**
+   * Optional upper bound (set for a retired key), in the same format;
+   * `null`/absent = still active.
+   */
   notAfter?: string | null;
 }
 
@@ -178,11 +185,14 @@ export interface VerifyOptions {
    * are given in `signingKeys`. Only consulted when the bundle's signature
    * was verified by a caller-supplied key: its Solana anchor transaction
    * must then have been signed, as fee payer, by one of these wallets, on
-   * any cluster. Omit to leave the
-   * sender of such a bundle's Solana anchor unchecked.
+   * any cluster — and the bundle needs at least one such anchor to reach
+   * `pass`; without one the verdict is capped at `partial` (an `issuer_anchor`
+   * check says why). Omit to leave the sender of such a bundle's Solana
+   * anchor unchecked, in which case no Solana anchor is required for `pass`.
    *
    * Has no effect on a bundle signed by a pinned production key: those must
-   * be anchored by a wallet pinned in the package.
+   * be anchored by a wallet pinned in the package, and likewise need at least
+   * one such anchor to reach `pass`.
    */
   solanaAnchorWallets?: string[];
 

@@ -18,3 +18,5 @@
 1. `canonicalize(event)` → SHA-256 → `event_hash`.
 2. FreeTSA + DigiCert TSA requests against the Merkle root.
 3. Signing phase: `signAsync(hex_decode(event_hash), fixturesActiveKey)` → `server_signature`; `signing_key_id` is `base64url(SHA-256(publicKey)).slice(0, 16)`.
+
+**Why this is `pass` without a Solana anchor.** `pass` normally requires a Solana anchor sent by one of the ledger's known anchoring wallets (spec § 5, "issuer-bound anchor"). The fixtures keys are supplied with no anchoring wallets, which is the one case with no such requirement. Supply any anchoring wallet alongside the fixtures keys and this vector's verdict is `partial`, with an `issuer_anchor` record and no failing check (§ 7).

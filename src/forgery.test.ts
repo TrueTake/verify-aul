@@ -27,6 +27,7 @@ import { parsePemCert } from './tsa.js';
 import type { VerificationBundle, VerificationResult } from './types.js';
 import { buildFixturesCa, signFixturesTimeStampToken } from '../spec/tools/fixtures-ca.js';
 import {
+  MOCK_FEE_PAYER,
   TRUETAKE_MAINNET_WALLET,
   asSigningKey,
   eventHashFor,
@@ -321,6 +322,109 @@ describe('forgery: timestamp tokens from a self-made CA', () => {
     expect(result.checks).toContainEqual(
       expect.objectContaining({ check: 'signing_key_validity', status: 'fail' }),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The anchoring must be the issuer's, not just the signature
+// ---------------------------------------------------------------------------
+
+describe('forgery: genuine signature, attacker-made anchoring', () => {
+  // The server signature covers the event hash and nothing else. Someone
+  // holding a GENUINE signed bundle can therefore keep the signature and
+  // replace everything around it: a single-leaf Merkle proof they computed
+  // themselves, a fresh token from a public TSA over that root, and no Solana
+  // anchor at all. Every check on such a bundle passes.
+  //
+  // tier1-pass is exactly that shape — a single-leaf proof with real FreeTSA
+  // and DigiCert tokens over its root, no Solana anchor — so re-signed by
+  // LEDGER_KEY it stands in for the re-anchored bundle.
+  //
+  // A production key cannot sign in tests, so the ledger is modelled the way
+  // a non-production ledger is: its key supplied by the caller, its anchoring
+  // wallet named through `solanaAnchorWallets`. That is the same rule the
+  // pinned keys and pinned wallet get.
+  const reAnchored = async () => signBundle(await loadVector('tier1-pass.json'), LEDGER_KEY);
+  const ledger = (wallet: string) => ({
+    signingKeys: [asSigningKey(LEDGER_KEY)],
+    solanaAnchorWallets: [wallet],
+  });
+
+  it('is partial, never pass: nothing ties the anchoring to the ledger', async () => {
+    const result = await verifyBundle(await reAnchored(), ledger(TRUETAKE_MAINNET_WALLET));
+    expect(result.verdict).toBe('partial');
+    // Not a failure of any check — which is the point: every check passes.
+    expect(result.checks.filter((c) => c.status === 'fail')).toEqual([]);
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({ check: 'server_signature', status: 'pass' }),
+    );
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({ check: 'anchor:tsa_freetsa', status: 'pass' }),
+    );
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({
+        check: 'issuer_anchor',
+        status: 'skip',
+        details: expect.stringContaining("not tied to the ledger's anchoring wallet"),
+      }),
+    );
+  });
+
+  it('fails if the attacker adds a Solana anchor from their own wallet', async () => {
+    const bundle = await reAnchored();
+    const tx = { memo: bundle.merkle_proof!.root };
+    bundle.anchors = [...bundle.anchors!, mockSolanaAnchor(tx)];
+    const result = await withFetch(mockSolanaRpc({ tx }), () =>
+      verifyBundle(bundle, ledger(TRUETAKE_MAINNET_WALLET)),
+    );
+    expect(result.verdict).toBe('fail');
+    expect(result.checks.filter((c) => c.status === 'fail')).toEqual([
+      expect.objectContaining({
+        check: 'anchor:solana',
+        details: expect.stringContaining('not a trusted anchoring wallet'),
+      }),
+    ]);
+  });
+
+  it('cannot get there by naming the ledger wallet as fee payer either', async () => {
+    const bundle = await reAnchored();
+    const tx = { memo: bundle.merkle_proof!.root, claimFeePayer: TRUETAKE_MAINNET_WALLET };
+    bundle.anchors = [...bundle.anchors!, mockSolanaAnchor(tx)];
+    const result = await withFetch(mockSolanaRpc({ tx }), () =>
+      verifyBundle(bundle, ledger(TRUETAKE_MAINNET_WALLET)),
+    );
+    expect(result.verdict).toBe('fail');
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({
+        check: 'anchor:solana',
+        status: 'fail',
+        details: expect.stringContaining('signature is not valid for its fee payer'),
+      }),
+    );
+  });
+
+  it('the same bundle passes once the ledger wallet really anchored its root', async () => {
+    // Here the mock wallet IS the ledger's anchoring wallet.
+    const bundle = await reAnchored();
+    const tx = { memo: bundle.merkle_proof!.root };
+    bundle.anchors = [...bundle.anchors!, mockSolanaAnchor(tx)];
+    const result = await withFetch(mockSolanaRpc({ tx }), () =>
+      verifyBundle(bundle, ledger(MOCK_FEE_PAYER)),
+    );
+    expect(result.verdict).toBe('pass');
+    expect(result.checks.map((c) => c.check)).not.toContain('issuer_anchor');
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({
+        check: 'anchor:solana',
+        status: 'pass',
+        details: expect.stringContaining('trusted anchoring wallet'),
+      }),
+    );
+  });
+
+  it('with the production trust set, the re-anchored bundle is not even partial', async () => {
+    // No options: LEDGER_KEY is not pinned, so this fails on the signature.
+    expectRejectedForSignature(await verifyBundle(await reAnchored()));
   });
 });
 

@@ -29,12 +29,17 @@
  * https://www.truetake.com/.well-known/ledger-public-key.json.
  */
 
-export interface PinnedSigningKey {
-  /** Raw 32-byte Ed25519 public key, unpadded base64url (43 chars). */
-  publicKeyBase64Url: string;
-  /** ISO 8601 instant. Earliest anchor time accepted for this key. */
+import type { SigningKey } from '../types.js';
+
+/**
+ * A pinned key is a `SigningKey` (the public, caller-facing shape) whose
+ * validity window is mandatory: both bounds must be stated, `notAfter`
+ * explicitly `null` while the key is live.
+ */
+export interface PinnedSigningKey extends SigningKey {
+  /** RFC 3339 instant. Earliest anchor time accepted for this key. */
   notBefore: string;
-  /** ISO 8601 instant, or `null` while the key is the live signer. */
+  /** RFC 3339 instant, or `null` while the key is the live signer. */
   notAfter: string | null;
 }
 

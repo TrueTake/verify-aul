@@ -35,9 +35,13 @@ const BUNDLE_SCHEMA_PATH = resolve(ROOT, 'spec/schema/bundle.v1.json');
 const DISCLOSURE_SCHEMA_PATH = resolve(ROOT, 'spec/schema/disclosure.v1.json');
 const VECTORS_DIR = resolve(ROOT, 'spec/test-vectors');
 
-/** Deliberately schema-invalid vectors → the property each one violates. */
-const EXPECTED_SCHEMA_INVALID: Record<string, string> = {
-  'fail-missing-signature.json': 'server_signature',
+/**
+ * Deliberately schema-invalid vectors → the required properties each one
+ * omits. These must be the vector's ONLY schema errors: anything else wrong
+ * with it is a defect in the vector, not part of what it demonstrates.
+ */
+const EXPECTED_SCHEMA_INVALID: Record<string, string[]> = {
+  'fail-missing-signature.json': ['server_signature', 'signing_key_id'],
 };
 
 function main(): number {
@@ -74,16 +78,34 @@ function main(): number {
     const ok = validate(raw);
     const expectedMissing = EXPECTED_SCHEMA_INVALID[file];
     if (expectedMissing !== undefined) {
-      const cited = (validate.errors ?? []).some(
-        (e) => (e.params as { missingProperty?: string }).missingProperty === expectedMissing,
-      );
-      if (ok || !cited) {
+      const errors = validate.errors ?? [];
+      const expectedList = expectedMissing.map((p) => `'${p}'`).join(', ');
+      // A root-level `required` error naming one of the expected properties.
+      const missingOf = (e: (typeof errors)[number]): string | undefined =>
+        e.keyword === 'required' && e.instancePath === ''
+          ? (e.params as { missingProperty?: string }).missingProperty
+          : undefined;
+      const unexpected = errors.filter((e) => {
+        const missing = missingOf(e);
+        return missing === undefined || !expectedMissing.includes(missing);
+      });
+      const notCited = expectedMissing.filter((p) => !errors.some((e) => missingOf(e) === p));
+      if (ok || notCited.length > 0) {
         console.error(
-          `✗ ${file} is expected to FAIL ${kind} schema validation for missing '${expectedMissing}', but did not`,
+          `✗ ${file} is expected to FAIL ${kind} schema validation for missing ${expectedList}, ` +
+            (ok ? 'but it validated' : `but no error cites ${notCited.map((p) => `'${p}'`).join(', ')}`),
         );
         failures++;
+      } else if (unexpected.length > 0) {
+        console.error(
+          `✗ ${file} is expected to fail ${kind} schema validation ONLY for missing ${expectedList}, but also has:`,
+        );
+        for (const err of unexpected) {
+          console.error(`    ${err.instancePath || '(root)'} ${err.message}`);
+        }
+        failures++;
       } else {
-        console.log(`✓ ${file} is schema-invalid as intended (missing '${expectedMissing}')`);
+        console.log(`✓ ${file} is schema-invalid as intended (only: missing ${expectedList})`);
       }
       continue;
     }

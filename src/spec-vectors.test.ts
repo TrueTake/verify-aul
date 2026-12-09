@@ -125,6 +125,26 @@ describe('spec vectors', () => {
   });
 });
 
+describe('pass vectors with an anchoring wallet supplied (spec § 5, § 7)', () => {
+  // The pass vectors carry TSA anchors only. They pass above because the
+  // fixtures keys are supplied with no anchoring wallets — the § 5 exception.
+  // Name a wallet and they are held to it: no check fails, but with no Solana
+  // anchor from that wallet the verdict is capped at `partial`.
+  for (const filename of ['tier1-pass.json', 'tier2-pass.json']) {
+    it(`${filename} → partial, with an issuer_anchor record and no failing check`, async () => {
+      const result = await verifyBundle(await loadVector(filename), {
+        signingKeys: FIXTURES_SIGNING_KEYS,
+        solanaAnchorWallets: ['9HMQ9a8UJ7UQz99rjAkC57R31VenLNkktMTqy5DgP11o'],
+      });
+      expect(result.verdict).toBe('partial');
+      expect(result.checks.filter((c) => c.status === 'fail')).toEqual([]);
+      expect(result.checks).toContainEqual(
+        expect.objectContaining({ check: 'issuer_anchor', status: 'skip' }),
+      );
+    });
+  }
+});
+
 describe('spec vectors under the production trust set (no fixtures keys)', () => {
   // The fixtures signing keys are not pinned. Whatever else a vector gets
   // right, the production verifier must refuse it for its signature.

@@ -37,6 +37,8 @@ export interface VerifyFieldCommandOptions {
   trustAnchorsDer?: Uint8Array[];
   /** Extra ledger signing keys to trust (from `--signing-keys`). */
   signingKeys?: SigningKey[];
+  /** Anchoring wallets of the supplied keys' ledger (from `--solana-anchor-wallets`). */
+  solanaAnchorWallets?: string[];
   solanaRpcUrl?: string;
   json: boolean;
   verbose: boolean;
@@ -346,6 +348,9 @@ export async function runVerifyFieldCommand(opts: VerifyFieldCommandOptions): Pr
   }
   if (opts.signingKeys && opts.signingKeys.length > 0) {
     verifyOpts.signingKeys = opts.signingKeys;
+  }
+  if (opts.solanaAnchorWallets && opts.solanaAnchorWallets.length > 0) {
+    verifyOpts.solanaAnchorWallets = opts.solanaAnchorWallets;
   }
   if (opts.solanaRpcUrl) {
     verifyOpts.solanaRpcUrl = opts.solanaRpcUrl;
