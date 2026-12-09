@@ -516,7 +516,7 @@ async function verifyAnchor(
   /** Solana only: the fee payer was checked against a known wallet set. */
   senderChecked?: boolean;
 }> {
-  const checkName = `anchor:${String((anchor as { type?: unknown } | null)?.type)}`;
+  const checkName = `${ANCHOR_CHECK_PREFIX}${String((anchor as { type?: unknown } | null)?.type)}`;
   if (anchor === null || typeof anchor !== 'object') {
     return { check: { check: checkName, status: 'fail', details: 'anchor is not an object' } };
   }
@@ -546,11 +546,23 @@ async function verifyAnchor(
                   .filter((part) => part !== null)
                   .join(' ') || undefined,
             }
-          : {
-              check: checkName,
-              status: 'fail',
-              details: `solana anchor not verified: ${result.reason ?? 'unknown reason'}`,
-            },
+          : result.unanswered === true
+            ? {
+                // The endpoint said nothing about the transaction, so the
+                // anchor is unchecked, not refuted. `buildResult` caps the
+                // verdict at `partial` for any unchecked anchor.
+                check: checkName,
+                status: 'skip',
+                // What to do comes first: the CLI truncates details by default.
+                details:
+                  `not checked — re-run or use another RPC endpoint: the endpoint gave ` +
+                  `no answer (${result.reason ?? 'unknown reason'})`,
+              }
+            : {
+                check: checkName,
+                status: 'fail',
+                details: `solana anchor not verified: ${result.reason ?? 'unknown reason'}`,
+              },
         rpcUrlUsed: result.rpcUrlUsed,
         senderChecked: result.verified && result.senderChecked === true,
       };
@@ -612,6 +624,8 @@ async function verifyAnchor(
 
 /** Name of the record added when a verdict is capped for lack of an issuer-bound anchor. */
 const ISSUER_ANCHOR_CHECK = 'issuer_anchor';
+/** Prefix of every per-anchor check name (`anchor:solana`, `anchor:tsa_…`). */
+const ANCHOR_CHECK_PREFIX = 'anchor:';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX128_RE = /^[0-9a-f]{128}$/;
@@ -720,6 +734,10 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
  * `partial`, and an `issuer_anchor` record (status `skip`, so it is not a
  * failure) says why.
  *
+ * And the unchecked-anchor cap: an `anchor:*` record with status `skip` (the
+ * verifier could not reach the anchor's endpoint) holds the verdict at
+ * `partial` on every path, the one with no wallet set included.
+ *
  * Exported so tests can exercise the invariant directly: the check sequence
  * always records a `server_signature` result before any verdict is formed,
  * so no bundle can reach the guard on its own. Not part of the package's
@@ -745,16 +763,26 @@ export function buildResult(
       verdict = 'fail';
     }
   }
+  // An anchor the verifier could not check (its endpoint gave no answer) is
+  // neither a pass nor a failure. It can never count towards `pass`: without
+  // this cap, a bundle with no wallet set to be held to would reach `pass`
+  // on an RPC outage, with its Solana anchor never looked at.
+  const anchorUnchecked = checks.some(
+    (c) => c.check.startsWith(ANCHOR_CHECK_PREFIX) && c.status === 'skip',
+  );
   if (verdict !== 'fail' && issuerAnchorMissing) {
     checks.push({
       check: ISSUER_ANCHOR_CHECK,
       status: 'skip',
-      details:
-        "no Solana anchor from the ledger's anchoring wallet: the anchoring in this bundle " +
-        "is not tied to the ledger's anchoring wallet, so it does not show the ledger " +
-        'published this Merkle root',
+      details: anchorUnchecked
+        ? 'the Solana anchor could not be checked, so this run does not show the ledger ' +
+          'published this Merkle root'
+        : "no Solana anchor from the ledger's anchoring wallet: the anchoring in this bundle " +
+          "is not tied to the ledger's anchoring wallet, so it does not show the ledger " +
+          'published this Merkle root',
     });
     verdict = 'partial';
   }
+  if (verdict !== 'fail' && anchorUnchecked) verdict = 'partial';
   return { verdict, checks, rpc_endpoint_used: rpcUrl };
 }

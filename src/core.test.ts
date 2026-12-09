@@ -835,6 +835,60 @@ describe('issuer anchor', () => {
 // The verdict guard, in isolation
 // ---------------------------------------------------------------------------
 
+describe('Solana endpoint gives no answer', () => {
+  const down = () => mockSolanaRpc({ sequence: ['http-503'] });
+  const WITH_WALLET: VerifyOptions = { ...TRUSTED, solanaAnchorWallets: [MOCK_FEE_PAYER] };
+
+  it('is partial, with the anchor reported as not checked (wallets named)', async () => {
+    const result = await run(await makeTier1Bundle(), down(), WITH_WALLET);
+    expect(result.verdict).toBe('partial');
+    expect(checkOf(result, 'anchor:solana')).toMatchObject({
+      status: 'skip',
+      details: expect.stringContaining('the endpoint gave no answer (HTTP 503 (3 attempts))'),
+    });
+    expect(checkOf(result, 'issuer_anchor')).toMatchObject({
+      status: 'skip',
+      details: expect.stringContaining('could not be checked'),
+    });
+    expect(result.checks.some((c) => c.status === 'fail')).toBe(false);
+  });
+
+  it('is partial, never pass, for a caller key with no wallets named', async () => {
+    // This path has no issuer-anchor requirement, so nothing else would hold
+    // it back: without the cap an RPC outage would turn into `pass` with the
+    // Solana anchor never looked at.
+    const result = await run(await makeTier1Bundle(), down(), TRUSTED);
+    expect(result.verdict).toBe('partial');
+    expect(checkOf(result, 'anchor:solana')?.status).toBe('skip');
+    expect(checkOf(result, 'issuer_anchor')).toBeUndefined();
+  });
+
+  it('does not rescue a bundle that fails another check', async () => {
+    const result = await run(
+      await makeTier2Bundle({ server_signature: 'b'.repeat(128) }),
+      down(),
+      WITH_WALLET,
+    );
+    expect(result.verdict).toBe('fail');
+  });
+
+  it('"transaction not found" stays a failure', async () => {
+    const result = await run(await makeTier1Bundle(), mockSolanaRpc({ tx: null }), WITH_WALLET);
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'anchor:solana')).toMatchObject({
+      status: 'fail',
+      details: expect.stringContaining('transaction not found'),
+    });
+  });
+
+  it('passes when the endpoint answers on a retry', async () => {
+    const flaky = mockSolanaRpc({ ...ROOT_MEMO_TX, sequence: ['not-found', 'http-429', 'tx'] });
+    const result = await run(await makeTier1Bundle(), flaky, WITH_WALLET);
+    expect(result.verdict).toBe('pass');
+    expect(flaky.mock.calls.length).toBe(3);
+  });
+});
+
 describe('buildResult (where the verdict is formed)', () => {
   // `verifyBundle` records a `server_signature` result before it forms any
   // verdict, and returns `fail` itself when a check failed, so no bundle
@@ -909,6 +963,26 @@ describe('buildResult (where the verdict is formed)', () => {
 // ---------------------------------------------------------------------------
 // pending bundle
 // ---------------------------------------------------------------------------
+
+describe('buildResult: an unchecked anchor caps the verdict', () => {
+  const signed = { check: 'server_signature', status: 'pass' } as const;
+  const unchecked = { check: 'anchor:solana', status: 'skip' } as const;
+
+  it('pass becomes partial, with or without an issuer-anchor requirement', () => {
+    expect(buildResult('pass', [signed, unchecked], '').verdict).toBe('partial');
+    expect(buildResult('pass', [signed, unchecked], '', true).verdict).toBe('partial');
+  });
+
+  it('a skipped check that is not an anchor does not cap', () => {
+    const other = { check: 'anchoring', status: 'skip' } as const;
+    expect(buildResult('pass', [signed, other], '').verdict).toBe('pass');
+  });
+
+  it('fail stays fail', () => {
+    const failed = { check: 'merkle_inclusion', status: 'fail' } as const;
+    expect(buildResult('pass', [signed, unchecked, failed], '').verdict).toBe('fail');
+  });
+});
 
 describe('pending bundle', () => {
   const pending = (): VerificationBundle => ({

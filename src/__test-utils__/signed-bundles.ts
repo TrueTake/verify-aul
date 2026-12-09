@@ -194,15 +194,34 @@ export function solanaRpcResult(
  * the shape a real node returns for `encoding: 'base64'`. `result` overrides
  * the whole JSON-RPC result.
  */
+/**
+ * What one call to the mocked endpoint does, for `sequence`:
+ *  - `tx`            answer with the transaction (the default behaviour)
+ *  - `not-found`     answer `result: null`
+ *  - `http-<status>` a non-2xx response
+ *  - `network-error` `fetch` rejects, as on a dropped connection
+ *  - `rpc-error`     a JSON-RPC error object
+ *  - `not-json`      a 200 whose body does not parse
+ *  - `hang`          never respond; reject only when the request is aborted
+ */
+export type MockRpcStep =
+  | 'tx'
+  | 'not-found'
+  | `http-${number}`
+  | 'network-error'
+  | 'rpc-error'
+  | 'not-json'
+  | 'hang';
+
 export function mockSolanaRpc(options: {
   tx?: MockSolanaTx | null;
   result?: unknown;
   httpError?: boolean;
+  /** Per-call behaviour; the last entry repeats. Overrides `httpError`. */
+  sequence?: MockRpcStep[];
 }) {
-  return vi.fn().mockImplementation(async () => {
-    if (options.httpError) {
-      return { ok: false, status: 500, statusText: 'Internal Server Error' };
-    }
+  let call = 0;
+  const answer = () => {
     const tx = options.tx;
     return {
       ok: true,
@@ -217,6 +236,46 @@ export function mockSolanaRpc(options: {
               : solanaRpcResult(mockSolanaTransaction(tx).bytes, tx),
       }),
     };
+  };
+  return vi.fn().mockImplementation(async (_url: string, init?: { signal?: AbortSignal }) => {
+    const sequence = options.sequence;
+    const step: MockRpcStep | undefined = sequence
+      ? sequence[Math.min(call++, sequence.length - 1)]
+      : options.httpError
+        ? 'http-500'
+        : undefined;
+    if (step === undefined || step === 'tx') return answer();
+    if (step === 'not-found') {
+      return { ok: true, json: async () => ({ jsonrpc: '2.0', id: 1, result: null }) };
+    }
+    if (step === 'network-error') throw new TypeError('fetch failed');
+    if (step === 'rpc-error') {
+      return {
+        ok: true,
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32005, message: 'Node is behind by 1200 slots' },
+        }),
+      };
+    }
+    if (step === 'not-json') {
+      return {
+        ok: true,
+        json: async () => {
+          throw new SyntaxError('Unexpected token < in JSON');
+        },
+      };
+    }
+    if (step === 'hang') {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () =>
+          reject(new DOMException('The operation was aborted.', 'AbortError')),
+        );
+      });
+    }
+    const status = Number(step.slice('http-'.length));
+    return { ok: false, status, statusText: 'mock' };
   });
 }
 

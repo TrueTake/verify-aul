@@ -11,7 +11,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   MOCK_FEE_PAYER,
@@ -22,6 +22,7 @@ import {
   mockSolanaTransaction,
   solanaRpcResult,
   withFetch,
+  type MockRpcStep,
   type MockSolanaTx,
 } from './__test-utils__/signed-bundles.js';
 import {
@@ -32,6 +33,7 @@ import {
   checkSolanaAnchorTransaction,
   decodeSolanaAddress,
   parseSolanaTransaction,
+  _setSolanaRpcPolicyForTests,
   verifySolanaMemo,
 } from './solana.js';
 import { SOLANA_ANCHOR_WALLETS } from './trust-anchors/solana-wallets.js';
@@ -334,6 +336,140 @@ describe('verifySolanaMemo', () => {
       expect(result.verified, sig).toBe(false);
       expect(fetchMock).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('verifySolanaMemo: an endpoint that is slow, flaky or down', () => {
+  // The retry waits are zeroed for every test (see vitest-setup.ts); the
+  // attempt count (3) is the production one.
+  afterEach(() => _setSolanaRpcPolicyForTests({ backoffMs: [0] }));
+
+  const TX: MockSolanaTx = { memo: ROOT };
+  const ask = (sequence: MockRpcStep[]) => {
+    const fetchMock = mockSolanaRpc({ tx: TX, sequence });
+    return withFetch(fetchMock, () =>
+      verifySolanaMemo(mockSolanaTransaction(TX).signature, 'mainnet-beta', ROOT),
+    ).then((result) => ({ result, calls: fetchMock.mock.calls.length }));
+  };
+
+  it.each<[string, MockRpcStep]>([
+    ['"not found" from one node', 'not-found'],
+    ['a dropped connection', 'network-error'],
+    ['HTTP 429', 'http-429'],
+    ['HTTP 503', 'http-503'],
+    ['a JSON-RPC error', 'rpc-error'],
+    ['a body that is not JSON', 'not-json'],
+  ])('retries after %s and verifies once the endpoint answers', async (_label, step) => {
+    const { result, calls } = await ask([step, 'tx']);
+    expect(result.verified).toBe(true);
+    expect(result.unanswered).toBeUndefined();
+    expect(calls).toBe(2);
+  });
+
+  it('"not found" on every attempt is a failure, not "unanswered"', async () => {
+    // An endpoint that answers "no such transaction" has answered. This is
+    // also what an invented signature looks like, so it must stay a failure.
+    const { result, calls } = await ask(['not-found']);
+    expect(result).toMatchObject({ verified: false });
+    expect(result.unanswered).toBeUndefined();
+    expect(result.reason).toMatch(/transaction not found .*\(3 attempts\)/);
+    expect(calls).toBe(3);
+  });
+
+  it.each<[string, MockRpcStep, RegExp]>([
+    ['never connects', 'network-error', /request failed \(fetch failed\) \(3 attempts\)/],
+    ['keeps returning 503', 'http-503', /HTTP 503 \(3 attempts\)/],
+    ['keeps returning a JSON-RPC error', 'rpc-error', /RPC error -32005: .* \(3 attempts\)/],
+  ])('an endpoint that %s is "unanswered", never verified', async (_label, step, reason) => {
+    const { result, calls } = await ask([step]);
+    expect(result.verified).toBe(false);
+    expect(result.unanswered).toBe(true);
+    expect(result.reason).toMatch(reason);
+    expect(calls).toBe(3);
+  });
+
+  it.each<[string, unknown]>([
+    ['an empty object', {}],
+    ['a gateway message with no result', { message: 'rate limited' }],
+    ['an array', []],
+    ['null', null],
+  ])('a 200 whose body is %s is "unanswered", not "transaction not found"', async (_l, body) => {
+    const fetchMock = async () => ({ ok: true, json: async () => body });
+    const result = await withFetch(fetchMock as never, () =>
+      verifySolanaMemo(mockSolanaTransaction(TX).signature, 'mainnet-beta', ROOT),
+    );
+    expect(result).toMatchObject({ verified: false, unanswered: true });
+  });
+
+  it('one "not found" answer decides, whatever the other attempts did', async () => {
+    // The endpoint answered once that it has no such transaction. Failing
+    // before or after that answer must not soften it into "not checked".
+    for (const sequence of [
+      ['not-found', 'not-found', 'http-503'],
+      ['http-503', 'http-503', 'not-found'],
+      ['not-found', 'network-error', 'http-429'],
+    ] as MockRpcStep[][]) {
+      const { result } = await ask(sequence);
+      expect(result.verified, sequence.join()).toBe(false);
+      expect(result.unanswered, sequence.join()).toBeUndefined();
+      expect(result.reason, sequence.join()).toMatch(/transaction not found/);
+    }
+  });
+
+  it('does not retry a refusal that a retry cannot change (HTTP 403)', async () => {
+    const { result, calls } = await ask(['http-403', 'tx']);
+    expect(result).toMatchObject({ verified: false, unanswered: true });
+    expect(result.reason).toBe('HTTP 403 (1 attempt)');
+    expect(calls).toBe(1);
+  });
+
+  it('gives up on an endpoint that never responds, within the time budget', async () => {
+    _setSolanaRpcPolicyForTests({ backoffMs: [0], attemptTimeoutMs: 20, totalBudgetMs: 200 });
+    const started = Date.now();
+    const { result, calls } = await ask(['hang']);
+    expect(result).toMatchObject({ verified: false, unanswered: true });
+    expect(result.reason).toMatch(/no response within/);
+    expect(calls).toBe(3);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('a slow first attempt does not stop a later one from verifying', async () => {
+    _setSolanaRpcPolicyForTests({ backoffMs: [0], attemptTimeoutMs: 20, totalBudgetMs: 2_000 });
+    const { result, calls } = await ask(['hang', 'tx']);
+    expect(result.verified).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it('stops retrying once the overall budget is spent', async () => {
+    _setSolanaRpcPolicyForTests({ backoffMs: [500], attempts: 10, totalBudgetMs: 100 });
+    const { result, calls } = await ask(['http-503']);
+    expect(result.unanswered).toBe(true);
+    // The first wait alone would overrun the budget, so there is no second call.
+    expect(calls).toBe(1);
+  });
+
+  it('copies at most a bounded amount of endpoint text into the reason', async () => {
+    const fetchMock = async () => ({
+      ok: true,
+      json: async () => ({ jsonrpc: '2.0', id: 1, error: { code: 1, message: 'x'.repeat(5000) } }),
+    });
+    const result = await withFetch(fetchMock as never, () =>
+      verifySolanaMemo(mockSolanaTransaction(TX).signature, 'mainnet-beta', ROOT),
+    );
+    expect(result.unanswered).toBe(true);
+    expect(result.reason!.length).toBeLessThan(260);
+  });
+
+  it('a transaction the endpoint returns is still held to every check', async () => {
+    // "Unanswered" is only ever about the endpoint. A transaction that came
+    // back and is wrong is a failure, however flaky the endpoint was first.
+    const wrong: MockSolanaTx = { memo: 'cd'.repeat(32) };
+    const fetchMock = mockSolanaRpc({ tx: wrong, sequence: ['http-503', 'tx'] });
+    const result = await withFetch(fetchMock, () =>
+      verifySolanaMemo(mockSolanaTransaction(wrong).signature, 'mainnet-beta', ROOT),
+    );
+    expect(result).toMatchObject({ verified: false, reason: 'memo content is not the Merkle root' });
+    expect(result.unanswered).toBeUndefined();
   });
 });
 

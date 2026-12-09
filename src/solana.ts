@@ -86,6 +86,14 @@ export interface SolanaVerifyResult {
   feePayer?: string;
   /** True if the fee payer was checked against `allowedSenders`. */
   senderChecked?: boolean;
+  /**
+   * True when the RPC endpoint gave no answer about the transaction at all:
+   * it could not be reached, timed out, refused the request or returned an
+   * error. The anchor was not checked — this is not evidence for or against
+   * it. Only ever set together with `verified: false`. An endpoint that
+   * answers "no such transaction" is an answer, and is not this.
+   */
+  unanswered?: boolean;
   rpcUrlUsed: string;
 }
 
@@ -369,6 +377,172 @@ function base64ToBytes(text: string): Uint8Array | null {
 // ---------------------------------------------------------------------------
 
 /**
+ * How the one RPC call is bounded and retried.
+ *
+ * Public endpoints are slow and inconsistent: the same finalized transaction
+ * has been seen to take 3–19 s, to time out, and to come back as "not found"
+ * from one node and found from the next. So every attempt has a timeout,
+ * and a timeout, a transport failure, an HTTP 408/425/429/5xx, a JSON-RPC
+ * error and a "not found" are each retried, within one overall budget.
+ */
+interface SolanaRpcPolicy {
+  /** Total attempts, the first included. */
+  attempts: number;
+  /** Longest one attempt may take, response body included. */
+  attemptTimeoutMs: number;
+  /** Longest the whole call may take across attempts and waits. */
+  totalBudgetMs: number;
+  /** Wait before retry n (index n-1); the last entry repeats. */
+  backoffMs: readonly number[];
+}
+
+const DEFAULT_RPC_POLICY: SolanaRpcPolicy = {
+  attempts: 3,
+  attemptTimeoutMs: 30_000,
+  totalBudgetMs: 60_000,
+  backoffMs: [1_000, 3_000],
+};
+
+let rpcPolicy: SolanaRpcPolicy = DEFAULT_RPC_POLICY;
+
+/**
+ * Test-only: override the retry policy (no argument restores the default).
+ * Not re-exported from the package entry points. It changes how long the
+ * verifier waits, never what it accepts.
+ */
+export function _setSolanaRpcPolicyForTests(overrides?: Partial<SolanaRpcPolicy>): void {
+  rpcPolicy = { ...DEFAULT_RPC_POLICY, ...overrides };
+}
+
+/**
+ * One attempt's outcome. `answered: false` means the endpoint said nothing
+ * about the transaction; `tx: null` means it answered that it has no such
+ * finalized transaction.
+ */
+type RpcOutcome =
+  | { answered: true; tx: SolanaTransaction | null }
+  | { answered: false; reason: string; retryable: boolean };
+
+const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429]);
+
+/** Cap on endpoint-supplied text copied into a check's details. */
+const MAX_RPC_ERROR_TEXT = 200;
+
+async function requestTransactionOnce(
+  rpcUrl: string,
+  body: unknown,
+  timeoutMs: number,
+): Promise<RpcOutcome> {
+  const controller = new AbortController();
+  // The timer covers reading the body too, not just the response headers.
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timedOut = (): RpcOutcome => ({
+    answered: false,
+    reason: `no response within ${Math.round(timeoutMs / 1000)}s`,
+    retryable: true,
+  });
+  try {
+    let response: Response;
+    try {
+      response = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) return timedOut();
+      return {
+        answered: false,
+        reason: `request failed (${err instanceof Error ? err.message : String(err)})`.slice(
+          0,
+          MAX_RPC_ERROR_TEXT,
+        ),
+        retryable: true,
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        answered: false,
+        reason: `HTTP ${response.status}`,
+        retryable: response.status >= 500 || RETRYABLE_HTTP_STATUS.has(response.status),
+      };
+    }
+
+    let json: SolanaRpcResponse | null;
+    try {
+      json = (await response.json()) as SolanaRpcResponse | null;
+    } catch {
+      if (controller.signal.aborted) return timedOut();
+      return { answered: false, reason: 'response was not JSON', retryable: true };
+    }
+    if (json === null || typeof json !== 'object') {
+      return { answered: false, reason: 'response was not a JSON-RPC object', retryable: true };
+    }
+    if (json.error) {
+      return {
+        answered: false,
+        reason: `RPC error ${String(json.error.code)}: ${String(json.error.message)}`.slice(
+          0,
+          MAX_RPC_ERROR_TEXT,
+        ),
+        retryable: true,
+      };
+    }
+    // Only a body that carries a `result` member is an answer. `{}`, an
+    // array or a gateway's `{"message": "rate limited"}` say nothing about
+    // the transaction, and must not be read as "no such transaction".
+    if (Array.isArray(json) || !Object.hasOwn(json, 'result')) {
+      return { answered: false, reason: 'response was not a JSON-RPC result', retryable: true };
+    }
+    return { answered: true, tx: json.result ?? null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Ask the endpoint for the transaction, retrying per `rpcPolicy`. Returns the
+ * outcome and how many attempts were made.
+ *
+ * The outcome is the transaction as soon as an attempt returns one. Failing
+ * that, "not found" if ANY attempt answered so, and "unanswered" only if no
+ * attempt was answered at all. So the order of a flaky endpoint's failures
+ * cannot turn an answered "no such transaction" into "not checked".
+ */
+async function requestTransaction(
+  rpcUrl: string,
+  body: unknown,
+): Promise<{ outcome: RpcOutcome; attempts: number }> {
+  const policy = rpcPolicy;
+  const started = Date.now();
+  let attempts = 0;
+  let sawNotFound = false;
+  const settle = (outcome: RpcOutcome): { outcome: RpcOutcome; attempts: number } => ({
+    outcome: sawNotFound ? { answered: true, tx: null } : outcome,
+    attempts,
+  });
+  for (;;) {
+    const remaining = policy.totalBudgetMs - (Date.now() - started);
+    attempts++;
+    const outcome = await requestTransactionOnce(
+      rpcUrl,
+      body,
+      Math.max(1, Math.min(policy.attemptTimeoutMs, remaining)),
+    );
+    if (outcome.answered && outcome.tx !== null) return { outcome, attempts };
+    if (outcome.answered) sawNotFound = true;
+    // "Not found" is retried too: public nodes disagree about history.
+    const retryable = outcome.answered || outcome.retryable;
+    if (!retryable || attempts >= policy.attempts) return settle(outcome);
+    const wait = policy.backoffMs[Math.min(attempts - 1, policy.backoffMs.length - 1)] ?? 0;
+    if (Date.now() - started + wait >= policy.totalBudgetMs) return settle(outcome);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+}
+
+/**
  * Fetch a transaction's raw bytes and verify it as a memo anchor: the checks
  * of `checkSolanaAnchorTransaction` on the bytes, plus the endpoint's report
  * that the transaction is finalized and succeeded.
@@ -381,6 +555,12 @@ function base64ToBytes(text: string): Uint8Array | null {
  * @param rpcUrlOverride - Optional RPC URL override
  * @param allowedSenders - If given, the fee payer must be one of these
  *   addresses. An empty set rejects every transaction.
+ *
+ * The RPC call is bounded and retried (see `SolanaRpcPolicy`). If the
+ * endpoint never answers, the result is `verified: false` with
+ * `unanswered: true` — "not checked", which callers must not treat as a pass
+ * and need not treat as a forgery. Everything else that is not a verified
+ * anchor, "transaction not found" included, is a plain failure.
  */
 export async function verifySolanaMemo(
   signature: string,
@@ -416,27 +596,21 @@ export async function verifySolanaMemo(
     ],
   };
 
-  const response = await fetch(rpcUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  const { outcome, attempts } = await requestTransaction(rpcUrl, body);
+  const tries = `${attempts} attempt${attempts === 1 ? '' : 's'}`;
 
-  if (!response.ok) {
-    throw new Error(
-      `[Solana verify] HTTP ${response.status} from RPC ${rpcUrl}: ${response.statusText}`,
-    );
+  if (!outcome.answered) {
+    return {
+      verified: false,
+      unanswered: true,
+      reason: `${outcome.reason} (${tries})`,
+      rpcUrlUsed: rpcUrl,
+    };
   }
 
-  const json = (await response.json()) as SolanaRpcResponse;
-
-  if (json.error) {
-    throw new Error(`[Solana verify] RPC error ${json.error.code}: ${json.error.message}`);
-  }
-
-  const tx = json.result;
+  const tx = outcome.tx;
   if (!tx) {
-    return failed('transaction not found (or not finalized) on this cluster');
+    return failed(`transaction not found (or not finalized) on this cluster (${tries})`);
   }
 
   const encoded = Array.isArray(tx.transaction) ? tx.transaction[0] : undefined;

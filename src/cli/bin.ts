@@ -280,7 +280,10 @@ Options:
                            bundle's Solana anchor is not checked. Bundles signed by
                            a pinned production key are always held to the pinned
                            TrueTake wallet.
-  --solana-rpc <url>       Override the Solana RPC endpoint
+  --solana-rpc <url>       Override the Solana RPC endpoint. Requests time out
+                           after 30s and are retried (3 attempts). An endpoint
+                           that gives no answer leaves the Solana anchor not
+                           checked, and the verdict PARTIAL at best.
   --json                   Output machine-parseable JSON to stdout
   --verbose                Include full details for each check (no truncation)
   -h, --help               Show this help message

@@ -6,7 +6,19 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
-## [3.0.0] — unreleased (date at release)
+## [3.0.1] — 2026-12-10
+
+### Fixed
+
+- **The Solana RPC call has a timeout and is retried.** It had neither, so a slow public endpoint could hang the verifier indefinitely, and one node answering "not found" for a transaction the next node has failed a genuine bundle. Each attempt now has a 30-second timeout, and a timeout, a transport failure, an HTTP 408/425/429/5xx, a JSON-RPC error and a "not found" are each retried — up to three attempts, with 1 s and 3 s waits, inside a 60-second budget for the whole call.
+
+### Changed
+
+- **An RPC endpoint that gives no answer is reported as "not checked", and the verdict is `partial`, not `fail`.** If the endpoint still cannot be reached, times out, refuses the request (any non-2xx status) or returns a JSON-RPC error or a body with no `result` after the retries, the `anchor:solana` check has status `skip` with the reason, and the verdict is capped at `partial` — including for a bundle signed by a caller-supplied key with no anchoring wallets named, which has no other cap. It was `fail` with `error: …`. A `fail` now always means a check was refuted, not that the network was down; a `pass` is unchanged and still needs the anchor to be fetched and verified.
+- **"Transaction not found" is still `fail`.** An endpoint that answers that it has no such finalized transaction has answered, and that is also what an invented signature looks like. One such answer decides, even if other attempts went unanswered. The details now say how many attempts were made. If a genuine bundle fails this way on a public endpoint, re-run or pass `--solana-rpc`.
+- The hosted page's `partial` label covers the new case.
+
+## [3.0.0] — 2026-12-09
 
 ### Security
 

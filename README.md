@@ -118,6 +118,13 @@ Each address is base58 and must decode to 32 bytes; anything else is a usage err
   finalized and succeeded, and when: pin a known-good endpoint via
   `--solana-rpc <url>` or compare several. See
   [spec §10.10](./spec/v1.md#1010-trust-model-and-operational-constraints).
+- **Slow or unreachable Solana RPC.** Public endpoints are slow and
+  inconsistent. Each request has a 30-second timeout and is retried (three
+  attempts, 60 seconds in all). If the endpoint still gives no answer, the
+  `anchor:solana` check is reported as not checked (`skip`) and the verdict
+  is `partial`: the bundle was not refuted, but it was not fully verified
+  either. Re-run, or pass `--solana-rpc <url>`. An endpoint that answers
+  "transaction not found" has answered, and that is a `fail`.
 - **Payload size.** The CLI refuses bundle / disclosure files larger than
   10 MB to mitigate DoS against automated verification pipelines.
 
