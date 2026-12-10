@@ -30,6 +30,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hexToBytes } from '@noble/hashes/utils.js';
 
+import { mockSolanaAnchor, mockSolanaRpc, withFetch } from './__test-utils__/signed-bundles.js';
 import { verifyBundle } from './core.js';
 import { computeLeafHash, verifyFieldProof } from './field-commitment.js';
 import type { MerkleSibling, VerificationBundle } from './types.js';
@@ -140,6 +141,30 @@ describe('pass vectors with an anchoring wallet supplied (spec § 5, § 7)', () 
       expect(result.checks.filter((c) => c.status === 'fail')).toEqual([]);
       expect(result.checks).toContainEqual(
         expect.objectContaining({ check: 'issuer_anchor', status: 'skip' }),
+      );
+    });
+  }
+});
+
+describe('pass vectors with a Solana anchor whose endpoint gives no answer (spec § 4.5, § 5)', () => {
+  // The vectors' anchors are not covered by the signature, so a Solana anchor
+  // can be added here. Against an endpoint that only returns errors it is
+  // not checked: no check fails, and the verdict is capped at `partial` —
+  // on the § 5 exception path too (fixtures keys, no wallets named).
+  for (const filename of ['tier1-pass.json', 'tier2-pass.json']) {
+    it(`${filename} → partial, with anchor:solana skipped and no failing check`, async () => {
+      const bundle = await loadVector(filename);
+      bundle.anchors = [
+        ...bundle.anchors!,
+        mockSolanaAnchor({ memo: bundle.merkle_proof!.root }),
+      ];
+      const result = await withFetch(mockSolanaRpc({ sequence: ['http-503'] }), () =>
+        verifyBundle(bundle, { signingKeys: FIXTURES_SIGNING_KEYS }),
+      );
+      expect(result.verdict).toBe('partial');
+      expect(result.checks.filter((c) => c.status === 'fail')).toEqual([]);
+      expect(result.checks).toContainEqual(
+        expect.objectContaining({ check: 'anchor:solana', status: 'skip' }),
       );
     });
   }

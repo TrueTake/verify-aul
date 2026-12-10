@@ -370,6 +370,51 @@ describe('forgery: genuine signature, attacker-made anchoring', () => {
     );
   });
 
+  it('an unreachable RPC does not turn it into a pass', async () => {
+    // The attacker names a Solana transaction — any 64-byte signature will
+    // do — and the verifier's endpoint happens to be down (or is one the
+    // attacker talked the user into). "Not checked" must never count as
+    // anchored: the verdict is the same `partial` as with no Solana anchor.
+    const bundle = await reAnchored();
+    bundle.anchors = [...bundle.anchors!, mockSolanaAnchor({ memo: bundle.merkle_proof!.root })];
+    for (const step of ['http-503', 'network-error', 'http-403'] as const) {
+      const result = await withFetch(mockSolanaRpc({ sequence: [step] }), () =>
+        verifyBundle(bundle, ledger(TRUETAKE_MAINNET_WALLET)),
+      );
+      expect(result.verdict, step).toBe('partial');
+      expect(result.checks).toContainEqual(
+        expect.objectContaining({ check: 'anchor:solana', status: 'skip' }),
+      );
+    }
+  });
+
+  it('an unreachable RPC does not turn it into a pass when no wallets are named either', async () => {
+    // The one path with no issuer-anchor requirement. An outage must not be
+    // the thing that lets a bundle through with its Solana anchor unseen.
+    const bundle = await reAnchored();
+    bundle.anchors = [...bundle.anchors!, mockSolanaAnchor({ memo: bundle.merkle_proof!.root })];
+    const result = await withFetch(mockSolanaRpc({ sequence: ['http-503'] }), () =>
+      verifyBundle(bundle, { signingKeys: [asSigningKey(LEDGER_KEY)] }),
+    );
+    expect(result.verdict).toBe('partial');
+  });
+
+  it('an invented Solana signature fails: "not found" is an answer', async () => {
+    const bundle = await reAnchored();
+    bundle.anchors = [...bundle.anchors!, mockSolanaAnchor({ memo: bundle.merkle_proof!.root })];
+    const result = await withFetch(mockSolanaRpc({ tx: null }), () =>
+      verifyBundle(bundle, ledger(TRUETAKE_MAINNET_WALLET)),
+    );
+    expect(result.verdict).toBe('fail');
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({
+        check: 'anchor:solana',
+        status: 'fail',
+        details: expect.stringContaining('transaction not found'),
+      }),
+    );
+  });
+
   it('fails if the attacker adds a Solana anchor from their own wallet', async () => {
     const bundle = await reAnchored();
     const tx = { memo: bundle.merkle_proof!.root };

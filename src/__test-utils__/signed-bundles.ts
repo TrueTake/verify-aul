@@ -189,34 +189,95 @@ export function solanaRpcResult(
 }
 
 /**
+ * What one call to the mocked endpoint does, for `sequence`:
+ *  - `tx`            answer with the transaction (the default behaviour)
+ *  - `not-found`     answer `result: null`
+ *  - `http-<status>` a non-2xx response
+ *  - `network-error` `fetch` rejects, as on a dropped connection
+ *  - `rpc-error`     a JSON-RPC error object
+ *  - `not-json`      a 200 whose body does not parse
+ *  - `hang`          never respond; reject only when the request is aborted
+ *  - `hang-body`     respond 200, then never send the body; the body read
+ *                    rejects only when the request is aborted
+ */
+export type MockRpcStep =
+  | 'tx'
+  | 'not-found'
+  | `http-${number}`
+  | 'network-error'
+  | 'rpc-error'
+  | 'not-json'
+  | 'hang'
+  | 'hang-body';
+
+/** A 200 response carrying `value` as its JSON body. */
+export function jsonResponse(value: unknown): Response {
+  return new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+}
+
+/**
  * A `fetch` stand-in for a Solana RPC `getTransaction` call. Whatever
  * signature is requested, it answers with the transaction `tx` describes, in
  * the shape a real node returns for `encoding: 'base64'`. `result` overrides
- * the whole JSON-RPC result.
+ * the whole JSON-RPC result. Responses are real `Response` objects, so the
+ * verifier reads them the way it reads a node's.
  */
 export function mockSolanaRpc(options: {
   tx?: MockSolanaTx | null;
   result?: unknown;
   httpError?: boolean;
+  /** Per-call behaviour; the last entry repeats. Overrides `httpError`. */
+  sequence?: MockRpcStep[];
 }) {
-  return vi.fn().mockImplementation(async () => {
-    if (options.httpError) {
-      return { ok: false, status: 500, statusText: 'Internal Server Error' };
-    }
+  let call = 0;
+  const answer = () => {
     const tx = options.tx;
-    return {
-      ok: true,
-      json: async () => ({
+    return jsonResponse({
+      jsonrpc: '2.0',
+      id: 1,
+      result:
+        options.result !== undefined
+          ? options.result
+          : tx === null || tx === undefined
+            ? null
+            : solanaRpcResult(mockSolanaTransaction(tx).bytes, tx),
+    });
+  };
+  const aborted = () => new DOMException('The operation was aborted.', 'AbortError');
+  return vi.fn().mockImplementation(async (_url: string, init?: { signal?: AbortSignal }) => {
+    const sequence = options.sequence;
+    const step: MockRpcStep | undefined = sequence
+      ? sequence[Math.min(call++, sequence.length - 1)]
+      : options.httpError
+        ? 'http-500'
+        : undefined;
+    if (step === undefined || step === 'tx') return answer();
+    if (step === 'not-found') return jsonResponse({ jsonrpc: '2.0', id: 1, result: null });
+    if (step === 'network-error') throw new TypeError('fetch failed');
+    if (step === 'rpc-error') {
+      return jsonResponse({
         jsonrpc: '2.0',
         id: 1,
-        result:
-          options.result !== undefined
-            ? options.result
-            : tx === null || tx === undefined
-              ? null
-              : solanaRpcResult(mockSolanaTransaction(tx).bytes, tx),
-      }),
-    };
+        error: { code: -32005, message: 'Node is behind by 1200 slots' },
+      });
+    }
+    if (step === 'not-json') return new Response('<html>502 Bad Gateway</html>');
+    if (step === 'hang') {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(aborted()));
+      });
+    }
+    if (step === 'hang-body') {
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => controller.error(aborted()));
+          },
+        }),
+      );
+    }
+    const status = Number(step.slice('http-'.length));
+    return new Response('mock', { status, statusText: 'mock' });
   });
 }
 

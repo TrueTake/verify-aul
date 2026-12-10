@@ -11,6 +11,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { renderReport } from '../web/verification-report.js';
+import {
+  asSigningKey,
+  mockSolanaAnchor,
+  mockSolanaRpc,
+  signBundle,
+  singleLeafRoot,
+  testKey,
+  withFetch,
+} from './__test-utils__/signed-bundles.js';
+import { verifyBundle } from './core.js';
 import type { VerificationResult } from './types.js';
 
 interface FakeElement {
@@ -78,10 +88,10 @@ describe('hosted verifier verdict labels', () => {
     expect(el.dataset['verdict']).toBe('pass');
   });
 
-  it('PARTIAL covers both incomplete anchoring and anchoring not tied to TrueTake’s wallet', () => {
+  it('PARTIAL covers anchoring that is incomplete, not checked, or not tied to TrueTake’s wallet', () => {
     const el = render('partial');
     expect(el.textContent).toBe(
-      'PARTIAL — signed by TrueTake’s ledger key; anchoring incomplete or not tied to TrueTake’s anchoring wallet',
+      'PARTIAL — signed by TrueTake’s ledger key; anchoring incomplete, not checked, or not tied to TrueTake’s anchoring wallet',
     );
     expect(el.dataset['verdict']).toBe('partial');
   });
@@ -104,5 +114,37 @@ describe('hosted verifier verdict labels', () => {
     const row = elements['checks']!.children[1]!;
     expect(row.children[0]).toMatchObject({ textContent: 'skip', dataset: { status: 'skip' } });
     expect(row.children[1]!.children.map((c) => c.textContent)).toEqual(['issuer_anchor', 'not tied']);
+  });
+
+  it('an anchor the RPC gave no answer for is listed as skipped, with the reason', async () => {
+    // The details are the verifier's own, from a real run against an endpoint
+    // that only returns HTTP 503 — not a string written for this test.
+    const key = await testKey('web labels');
+    const eventHash = 'ab'.repeat(32);
+    const root = singleLeafRoot(eventHash);
+    const bundle = await signBundle(
+      {
+        bundle_schema_version: 1,
+        status: 'confirmed',
+        event_hash: eventHash,
+        merkle_proof: { leaf_index: 0, siblings: [], root },
+        anchors: [mockSolanaAnchor({ memo: root })],
+        partial_anchors_reason: [],
+      },
+      key,
+    );
+    const result = await withFetch(mockSolanaRpc({ sequence: ['http-503'] }), () =>
+      verifyBundle(bundle, { signingKeys: [asSigningKey(key)], solanaRpcUrl: 'https://rpc.example' }),
+    );
+    expect(result.verdict).toBe('partial');
+    const index = result.checks.findIndex((c) => c.check === 'anchor:solana');
+    const details = result.checks[index]!.details!;
+    expect(details).toBe('not checked: HTTP 503 (3 attempts) — re-run or use another RPC endpoint');
+
+    renderReport(result);
+    expect(elements['verdict']!.dataset['verdict']).toBe('partial');
+    const row = elements['checks']!.children[index]!;
+    expect(row.children[0]).toMatchObject({ textContent: 'skip', dataset: { status: 'skip' } });
+    expect(row.children[1]!.children.map((c) => c.textContent)).toEqual(['anchor:solana', details]);
   });
 });

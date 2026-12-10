@@ -13,12 +13,13 @@ import type { VerificationResult } from '../src/index.js';
 // package. A Tier 1 proof shows that for a hash; only a Tier 2 bundle also
 // shows the event's contents. PARTIAL covers every way the anchoring can fall
 // short without a check failing: still pending, a provider that failed at
-// issuance, or no Solana anchor from TrueTake's anchoring wallet (the
+// issuance, a Solana RPC endpoint that gave no answer (the anchor is listed
+// as skipped), or no Solana anchor from TrueTake's anchoring wallet (the
 // `issuer_anchor` entry in the check list says which).
 const VERDICT_LABEL: Record<VerificationResult['verdict'], string> = {
   pass: 'PASS — signed by TrueTake’s ledger key; all anchors verified',
   partial:
-    'PARTIAL — signed by TrueTake’s ledger key; anchoring incomplete or not tied to TrueTake’s anchoring wallet',
+    'PARTIAL — signed by TrueTake’s ledger key; anchoring incomplete, not checked, or not tied to TrueTake’s anchoring wallet',
   fail: 'FAIL — not verified',
 };
 

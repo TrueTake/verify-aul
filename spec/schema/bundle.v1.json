@@ -48,10 +48,12 @@
       "$ref": "#/$defs/merkleProof"
     },
     "anchors": {
+      "description": "At most 8 anchors, of all types together (spec § 4.5).",
       "type": "array",
       "items": {
         "$ref": "#/$defs/anchor"
-      }
+      },
+      "maxItems": 8
     },
     "partial_anchors_reason": {
       "description": "Names of anchor providers that terminal-failed after retries. Empty array → fully confirmed.",
