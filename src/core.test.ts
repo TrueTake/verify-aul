@@ -17,6 +17,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
+import { formatText } from './cli/report.js';
 import { buildResult, verifyBundle } from './core.js';
 import { parseInstant, resolvePinnedSigningKeys, signingKeyId } from './signing-keys.js';
 import { SIGNING_KEYS, type PinnedSigningKey } from './trust-anchors/signing-keys.js';
@@ -582,6 +583,55 @@ describe('empty anchors', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Too many anchors — at most 8 (spec § 4.5)
+// ---------------------------------------------------------------------------
+
+describe('too many anchors', () => {
+  const anchors = (count: number) => Array.from({ length: count }, () => SOLANA_ANCHOR);
+
+  it.each([
+    ['a Tier 1 proof', makeTier1Bundle],
+    ['a Tier 2 bundle', makeTier2Bundle],
+  ])('%s with 9 anchors fails, and no request is made', async (_label, make) => {
+    const fetchMock = mockSolanaRpc(ROOT_MEMO_TX);
+    const result = await run(await make({ anchors: anchors(9) }), fetchMock);
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'anchors')).toEqual({
+      check: 'anchors',
+      status: 'fail',
+      details: 'too many anchors: the bundle has 9, and at most 8 are allowed',
+    });
+    // Rejected whole: no anchor was looked at, whatever its type.
+    expect(result.checks.filter((c) => c.check.startsWith('anchor:'))).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('the limit counts every anchor type, and a far larger array costs nothing either', async () => {
+    const fetchMock = mockSolanaRpc(ROOT_MEMO_TX);
+    const mixed = [
+      ...anchors(4),
+      ...Array.from({ length: 5 }, () => ({ type: 'tsa_freetsa' as const, token: 'AA==' })),
+    ];
+    const big = Array.from({ length: 100_000 }, () => SOLANA_ANCHOR);
+    for (const list of [mixed, big]) {
+      const result = await run(await makeTier1Bundle({ anchors: list }), fetchMock);
+      expect(result.verdict).toBe('fail');
+      expect(checkOf(result, 'anchors')?.details).toMatch(/^too many anchors/);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('8 anchors are still accepted, and each one is verified', async () => {
+    const fetchMock = mockSolanaRpc(ROOT_MEMO_TX);
+    const result = await run(await makeTier1Bundle({ anchors: anchors(8) }), fetchMock);
+    expect(result.verdict).toBe('pass');
+    expect(checkOf(result, 'anchors')).toBeUndefined();
+    expect(result.checks.filter((c) => c.check === 'anchor:solana' && c.status === 'pass')).toHaveLength(8);
+    expect(fetchMock.mock.calls.length).toBe(8);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Malformed `anchors` — bundle-controlled, so it fails, never throws
 // ---------------------------------------------------------------------------
 
@@ -832,7 +882,7 @@ describe('issuer anchor', () => {
 });
 
 // ---------------------------------------------------------------------------
-// The verdict guard, in isolation
+// Solana endpoint gives no answer — the anchor is not checked
 // ---------------------------------------------------------------------------
 
 describe('Solana endpoint gives no answer', () => {
@@ -842,15 +892,51 @@ describe('Solana endpoint gives no answer', () => {
   it('is partial, with the anchor reported as not checked (wallets named)', async () => {
     const result = await run(await makeTier1Bundle(), down(), WITH_WALLET);
     expect(result.verdict).toBe('partial');
-    expect(checkOf(result, 'anchor:solana')).toMatchObject({
+    expect(checkOf(result, 'anchor:solana')).toEqual({
+      check: 'anchor:solana',
       status: 'skip',
-      details: expect.stringContaining('the endpoint gave no answer (HTTP 503 (3 attempts))'),
+      details: 'not checked: HTTP 503 (3 attempts) — re-run or use another RPC endpoint',
     });
-    expect(checkOf(result, 'issuer_anchor')).toMatchObject({
-      status: 'skip',
-      details: expect.stringContaining('could not be checked'),
-    });
+    // Still says the anchoring is not tied to the wallet (spec § 5), and adds
+    // that the anchor went unchecked.
+    const issuerAnchor = checkOf(result, 'issuer_anchor');
+    expect(issuerAnchor?.status).toBe('skip');
+    expect(issuerAnchor?.details).toContain("not tied to the ledger's anchoring wallet");
+    expect(issuerAnchor?.details).toContain('the Solana anchor could not be checked');
     expect(result.checks.some((c) => c.status === 'fail')).toBe(false);
+  });
+
+  it.each([
+    ['HTTP 503', 'http-503', 'HTTP 503 (3 attempts)'],
+    ['a refusal', 'http-403', 'HTTP 403 (1 attempt)'],
+    ['a dropped connection', 'network-error', 'request failed (fetch failed) (3 attempts)'],
+    ['a JSON-RPC error', 'rpc-error', 'RPC error -32005: Node is behind by 1200 slots (3 attempts)'],
+  ] as const)('the CLI line shows the reason without --verbose (%s)', async (_label, step, reason) => {
+    // The default report keeps 77 characters of a check's details. The
+    // reason has to be inside them.
+    const result = await run(
+      await makeTier1Bundle(),
+      mockSolanaRpc({ sequence: [step] }),
+      WITH_WALLET,
+    );
+    const line = formatText('proof', 'proof.json', result, { useTty: false, verbose: false })
+      .split('\n')
+      .find((l) => l.includes('anchor:solana'));
+    expect(line).toContain(`anchor:solana — not checked: ${reason}`);
+  });
+
+  it('a timeout reason survives the CLI cut too, at its longest', async () => {
+    const details = 'not checked: no response within 30s (2 attempts) — re-run or use another RPC endpoint';
+    const text = formatText(
+      'proof',
+      'proof.json',
+      buildResult('pass', [
+        { check: 'server_signature', status: 'pass' },
+        { check: 'anchor:solana', status: 'skip', details },
+      ], ''),
+      { useTty: false, verbose: false },
+    );
+    expect(text).toContain('anchor:solana — not checked: no response within 30s (2 attempts) — re-run');
   });
 
   it('is partial, never pass, for a caller key with no wallets named', async () => {
@@ -861,6 +947,22 @@ describe('Solana endpoint gives no answer', () => {
     expect(result.verdict).toBe('partial');
     expect(checkOf(result, 'anchor:solana')?.status).toBe('skip');
     expect(checkOf(result, 'issuer_anchor')).toBeUndefined();
+    expect(result.checks.some((c) => c.status === 'fail')).toBe(false);
+  });
+
+  it('an RPC URL that is not a URL is a failure, not "not checked"', async () => {
+    const fetchMock = mockSolanaRpc(ROOT_MEMO_TX);
+    const result = await run(await makeTier1Bundle(), fetchMock, {
+      ...WITH_WALLET,
+      solanaRpcUrl: 'api.mainnet-beta.solana.com',
+    });
+    expect(result.verdict).toBe('fail');
+    expect(checkOf(result, 'anchor:solana')).toEqual({
+      check: 'anchor:solana',
+      status: 'fail',
+      details: 'solana anchor not verified: invalid RPC URL',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('does not rescue a bundle that fails another check', async () => {
@@ -888,6 +990,10 @@ describe('Solana endpoint gives no answer', () => {
     expect(flaky.mock.calls.length).toBe(3);
   });
 });
+
+// ---------------------------------------------------------------------------
+// The verdict guard, in isolation
+// ---------------------------------------------------------------------------
 
 describe('buildResult (where the verdict is formed)', () => {
   // `verifyBundle` records a `server_signature` result before it forms any
@@ -960,10 +1066,6 @@ describe('buildResult (where the verdict is formed)', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// pending bundle
-// ---------------------------------------------------------------------------
-
 describe('buildResult: an unchecked anchor caps the verdict', () => {
   const signed = { check: 'server_signature', status: 'pass' } as const;
   const unchecked = { check: 'anchor:solana', status: 'skip' } as const;
@@ -982,7 +1084,24 @@ describe('buildResult: an unchecked anchor caps the verdict', () => {
     const failed = { check: 'merkle_inclusion', status: 'fail' } as const;
     expect(buildResult('pass', [signed, unchecked, failed], '').verdict).toBe('fail');
   });
+
+  it('issuer_anchor always says "not tied", and adds "could not be checked" only when so', () => {
+    const NOT_TIED = "not tied to the ledger's anchoring wallet";
+    const absent = buildResult('pass', [signed], '', true).checks.at(-1)!;
+    expect(absent.check).toBe('issuer_anchor');
+    expect(absent.details).toContain(NOT_TIED);
+    expect(absent.details).not.toContain('could not be checked');
+
+    const notChecked = buildResult('pass', [signed, unchecked], '', true).checks.at(-1)!;
+    expect(notChecked.check).toBe('issuer_anchor');
+    expect(notChecked.details).toContain(NOT_TIED);
+    expect(notChecked.details).toContain('the Solana anchor could not be checked');
+  });
 });
+
+// ---------------------------------------------------------------------------
+// pending bundle
+// ---------------------------------------------------------------------------
 
 describe('pending bundle', () => {
   const pending = (): VerificationBundle => ({

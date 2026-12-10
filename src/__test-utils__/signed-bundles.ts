@@ -189,12 +189,6 @@ export function solanaRpcResult(
 }
 
 /**
- * A `fetch` stand-in for a Solana RPC `getTransaction` call. Whatever
- * signature is requested, it answers with the transaction `tx` describes, in
- * the shape a real node returns for `encoding: 'base64'`. `result` overrides
- * the whole JSON-RPC result.
- */
-/**
  * What one call to the mocked endpoint does, for `sequence`:
  *  - `tx`            answer with the transaction (the default behaviour)
  *  - `not-found`     answer `result: null`
@@ -203,6 +197,8 @@ export function solanaRpcResult(
  *  - `rpc-error`     a JSON-RPC error object
  *  - `not-json`      a 200 whose body does not parse
  *  - `hang`          never respond; reject only when the request is aborted
+ *  - `hang-body`     respond 200, then never send the body; the body read
+ *                    rejects only when the request is aborted
  */
 export type MockRpcStep =
   | 'tx'
@@ -211,8 +207,21 @@ export type MockRpcStep =
   | 'network-error'
   | 'rpc-error'
   | 'not-json'
-  | 'hang';
+  | 'hang'
+  | 'hang-body';
 
+/** A 200 response carrying `value` as its JSON body. */
+export function jsonResponse(value: unknown): Response {
+  return new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+}
+
+/**
+ * A `fetch` stand-in for a Solana RPC `getTransaction` call. Whatever
+ * signature is requested, it answers with the transaction `tx` describes, in
+ * the shape a real node returns for `encoding: 'base64'`. `result` overrides
+ * the whole JSON-RPC result. Responses are real `Response` objects, so the
+ * verifier reads them the way it reads a node's.
+ */
 export function mockSolanaRpc(options: {
   tx?: MockSolanaTx | null;
   result?: unknown;
@@ -223,20 +232,18 @@ export function mockSolanaRpc(options: {
   let call = 0;
   const answer = () => {
     const tx = options.tx;
-    return {
-      ok: true,
-      json: async () => ({
-        jsonrpc: '2.0',
-        id: 1,
-        result:
-          options.result !== undefined
-            ? options.result
-            : tx === null || tx === undefined
-              ? null
-              : solanaRpcResult(mockSolanaTransaction(tx).bytes, tx),
-      }),
-    };
+    return jsonResponse({
+      jsonrpc: '2.0',
+      id: 1,
+      result:
+        options.result !== undefined
+          ? options.result
+          : tx === null || tx === undefined
+            ? null
+            : solanaRpcResult(mockSolanaTransaction(tx).bytes, tx),
+    });
   };
+  const aborted = () => new DOMException('The operation was aborted.', 'AbortError');
   return vi.fn().mockImplementation(async (_url: string, init?: { signal?: AbortSignal }) => {
     const sequence = options.sequence;
     const step: MockRpcStep | undefined = sequence
@@ -245,37 +252,32 @@ export function mockSolanaRpc(options: {
         ? 'http-500'
         : undefined;
     if (step === undefined || step === 'tx') return answer();
-    if (step === 'not-found') {
-      return { ok: true, json: async () => ({ jsonrpc: '2.0', id: 1, result: null }) };
-    }
+    if (step === 'not-found') return jsonResponse({ jsonrpc: '2.0', id: 1, result: null });
     if (step === 'network-error') throw new TypeError('fetch failed');
     if (step === 'rpc-error') {
-      return {
-        ok: true,
-        json: async () => ({
-          jsonrpc: '2.0',
-          id: 1,
-          error: { code: -32005, message: 'Node is behind by 1200 slots' },
-        }),
-      };
-    }
-    if (step === 'not-json') {
-      return {
-        ok: true,
-        json: async () => {
-          throw new SyntaxError('Unexpected token < in JSON');
-        },
-      };
-    }
-    if (step === 'hang') {
-      return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () =>
-          reject(new DOMException('The operation was aborted.', 'AbortError')),
-        );
+      return jsonResponse({
+        jsonrpc: '2.0',
+        id: 1,
+        error: { code: -32005, message: 'Node is behind by 1200 slots' },
       });
     }
+    if (step === 'not-json') return new Response('<html>502 Bad Gateway</html>');
+    if (step === 'hang') {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(aborted()));
+      });
+    }
+    if (step === 'hang-body') {
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => controller.error(aborted()));
+          },
+        }),
+      );
+    }
     const status = Number(step.slice('http-'.length));
-    return { ok: false, status, statusText: 'mock' };
+    return new Response('mock', { status, statusText: 'mock' });
   });
 }
 
