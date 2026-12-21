@@ -6,6 +6,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### Changed
+
+- **Each TSA anchor label is verified against its own pinned CA.** Both labels were checked against one pooled CA set, so a FreeTSA token labelled `tsa_digicert` passed the DigiCert-named check. A `tsa_freetsa` token must now chain to `freetsa.pem` and a `tsa_digicert` token to `digicert.pem`; a mislabelled token fails with `not verified against the CA pinned for <label> (<name>, <file>)`. A CA supplied with `trustAnchors` / `--trust-anchors` is still accepted under either label. Passing details name the CA: `ca=freetsa.pem (pinned)`, `ca=digicert.pem (pinned)` or `ca=caller-supplied`. Every token TrueTake issued is signed by the authority its label names, so no genuine bundle changes verdict.
+- **Anchors carrying the same TSA token count as one check.** Copies are matched on the SHA-256 of the signed `TSTInfo` (new `tstInfoSha256` on `verifyTsaToken`'s result), not on their encoding. The merged check passes only if every copy passes and says `<k> identical <label> anchors counted as one check`. One token that passes under two TSA labels (possible only with a caller-supplied CA) fails the second.
+- **New `producer_claims` on the result, and a "Producer claims (unsigned)" line in every report.** It lists the anchor providers the bundle names and its `partial_anchors_reason`, sanitised and capped, with a sentence saying both are unsigned claims made by the bundle's producer. The CLI text and JSON output and the hosted page print it. The verdict rules are unchanged.
+- **The hosted page's PASS label** now reads "every anchor in the bundle verified" instead of "all anchors verified".
+
 ## [3.0.1] — 2026-12-10
 
 ### Fixed

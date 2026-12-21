@@ -31,7 +31,7 @@ import { BufferSourceConverter } from 'pvtsutils';
 import * as pkijs from 'pkijs';
 
 import { sha256 } from '@noble/hashes/sha2.js';
-import { hexToBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 
 const SHA256_OID = '2.16.840.1.101.3.4.2.1';
 const EXT_KEY_USAGE_OID = '2.5.29.37';
@@ -92,6 +92,14 @@ export interface TsaVerifyResult {
   verified: boolean;
   genTime?: Date;
   error?: string;
+  /**
+   * Hex SHA-256 of the encapsulated TSTInfo octets (the eContent). The CMS
+   * signature covers these bytes, so a bundle cannot change them without
+   * breaking the signature; two copies of one token that differ only in
+   * their outer encoding share this value. Set on every result once the
+   * eContent was extracted, pass or fail.
+   */
+  tstInfoSha256?: string;
 }
 
 /**
@@ -134,6 +142,7 @@ export async function verifyTsaToken(
   }
 
   const tstInfoBytes = toCleanArrayBuffer(eContent.valueBlock.valueHexView);
+  const tstInfoSha256 = bytesToHex(sha256(new Uint8Array(tstInfoBytes)));
   const tstInfo = pkijs.TSTInfo.fromBER(tstInfoBytes);
 
   // 4. Verify messageImprint matches expected Merkle root
@@ -150,6 +159,7 @@ export async function verifyTsaToken(
     return {
       verified: false,
       error: `TSA token messageImprint mismatch: token was timestamped with a different hash`,
+      tstInfoSha256,
     };
   }
 
@@ -159,6 +169,7 @@ export async function verifyTsaToken(
     return {
       verified: false,
       error: `Unsupported hash algorithm in TSA token: ${hashAlgOid}`,
+      tstInfoSha256,
     };
   }
 
@@ -175,7 +186,11 @@ export async function verifyTsaToken(
   // stays verifiable after the TSA's signing certificate expires.
   const trustedCerts = parseTrustAnchors(trustAnchors);
   if (trustedCerts.length === 0) {
-    return { verified: false, error: 'No trust anchors available to verify the TSA token' };
+    return {
+      verified: false,
+      error: 'No trust anchors available to verify the TSA token',
+      tstInfoSha256,
+    };
   }
 
   const merkleRootAb = toCleanArrayBuffer(merkleRootBytes);
@@ -190,13 +205,14 @@ export async function verifyTsaToken(
       extendedMode: true,
     });
     if (!result.signatureVerified || !result.signerCertificateVerified) {
-      return { verified: false, error: 'CMS signature verification failed' };
+      return { verified: false, error: 'CMS signature verification failed', tstInfoSha256 };
     }
     signerCert = result.signerCertificate ?? undefined;
   } catch (err) {
     return {
       verified: false,
       error: `CMS signature verification failed: ${errorMessage(err)}`,
+      tstInfoSha256,
     };
   }
 
@@ -207,10 +223,11 @@ export async function verifyTsaToken(
     return {
       verified: false,
       error: 'TSA token signer certificate is not a timestamping certificate',
+      tstInfoSha256,
     };
   }
 
-  return { verified: true, genTime: tstInfo.genTime };
+  return { verified: true, genTime: tstInfo.genTime, tstInfoSha256 };
 }
 
 // ---------------------------------------------------------------------------

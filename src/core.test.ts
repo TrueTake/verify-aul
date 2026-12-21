@@ -583,6 +583,38 @@ describe('empty anchors', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Producer claims — the bundle's unsigned statements about its anchors
+// ---------------------------------------------------------------------------
+
+describe('producer claims', () => {
+  it('are reported for a bundle that reached the anchor checks, even with no anchors', async () => {
+    const result = await verifyBundle(await makeTier1Bundle({ anchors: [] }), TRUSTED);
+    expect(result.producer_claims?.providers).toEqual([]);
+    expect(result.producer_claims?.note).toContain(
+      "Unsigned claims made by the bundle's producer, not covered by the ledger signature: the bundle names the anchor providers none and reports no failed providers",
+    );
+  });
+
+  it('treat a non-list partial_anchors_reason as none, as the verdict does', async () => {
+    const bundle = await makeTier1Bundle({
+      partial_anchors_reason: 'digicert' as unknown as string[],
+    });
+    const result = await run(bundle, mockSolanaRpc(ROOT_MEMO_TX));
+    expect(result.producer_claims?.partial_anchors_reason).toEqual([]);
+    expect(result.producer_claims?.note).toContain('no failed providers');
+  });
+
+  it('are absent when verification stopped before the anchors', async () => {
+    const result = await verifyBundle({
+      bundle_schema_version: 99,
+      status: 'confirmed',
+      event_hash: TEST_EVENT_HASH,
+    });
+    expect(result.producer_claims).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Too many anchors — at most 8 (spec § 4.5)
 // ---------------------------------------------------------------------------
 

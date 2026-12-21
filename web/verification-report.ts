@@ -12,12 +12,14 @@ import type { VerificationResult } from '../src/index.js';
 // event hash was signed by a TrueTake production ledger key pinned in the
 // package. A Tier 1 proof shows that for a hash; only a Tier 2 bundle also
 // shows the event's contents. PARTIAL covers every way the anchoring can fall
-// short without a check failing: still pending, a provider that failed at
-// issuance, a Solana RPC endpoint that gave no answer (the anchor is listed
+// short without a check failing: still pending, a provider the bundle says
+// failed at issuance (an unsigned claim), a Solana RPC endpoint that gave no answer (the anchor is listed
 // as skipped), or no Solana anchor from TrueTake's anchoring wallet (the
-// `issuer_anchor` entry in the check list says which).
+// `issuer_anchor` entry in the check list says which). PASS means every anchor
+// the bundle carries verified, not that any particular provider anchored it:
+// the bundle chooses its anchors, and the producer-claims line says so.
 const VERDICT_LABEL: Record<VerificationResult['verdict'], string> = {
-  pass: 'PASS — signed by TrueTake’s ledger key; all anchors verified',
+  pass: 'PASS — signed by TrueTake’s ledger key; every anchor in the bundle verified',
   partial:
     'PARTIAL — signed by TrueTake’s ledger key; anchoring incomplete, not checked, or not tied to TrueTake’s anchoring wallet',
   fail: 'FAIL — not verified',
@@ -67,6 +69,10 @@ export function renderReport(result: VerificationResult): void {
   rpcEl.textContent = result.rpc_endpoint_used
     ? `Solana RPC: ${result.rpc_endpoint_used}`
     : '';
+
+  // Optional element: bundle-supplied text, so textContent only.
+  const claimsEl = document.getElementById('producer-claims');
+  if (claimsEl) claimsEl.textContent = result.producer_claims?.note ?? '';
 }
 
 export function renderError(message: string): void {
@@ -82,4 +88,6 @@ export function renderError(message: string): void {
   verdictEl.textContent = `ERROR — ${message}`;
   checksEl.innerHTML = '';
   rpcEl.textContent = '';
+  const claimsEl = document.getElementById('producer-claims');
+  if (claimsEl) claimsEl.textContent = '';
 }

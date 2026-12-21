@@ -28,6 +28,10 @@
  *   At first call, each bundled PEM cert is parsed, its SubjectKeyIdentifier
  *   extracted, and its SHA-256 compared to TRUST_ANCHOR_FINGERPRINTS. A
  *   mismatch throws immediately — defense against supply-chain substitution.
+ *   Each bundled CA counts only for its own anchor label (TSA_LABEL_CA):
+ *   a `tsa_freetsa` token must chain to freetsa.pem and a `tsa_digicert`
+ *   token to digicert.pem. Caller-supplied CAs are accepted under either
+ *   label, and the check details say which CA verified the token.
  *   Pinned signing keys get the same treatment: each key id is re-derived
  *   from its key bytes and a mismatch throws.
  */
@@ -45,7 +49,7 @@ import {
 } from './signing-keys.js';
 import { resolveSolanaRpcUrl, verifySolanaMemo } from './solana.js';
 import { SOLANA_ANCHOR_WALLETS } from './trust-anchors/solana-wallets.js';
-import { extractSkiBytes, parsePemCert, verifyTsaToken } from './tsa.js';
+import { extractSkiBytes, parsePemCert, verifyTsaToken, type TsaVerifyResult } from './tsa.js';
 import { TRUST_ANCHOR_FINGERPRINTS } from './trust-anchors/fingerprints.js';
 
 import type {
@@ -216,8 +220,25 @@ const BUNDLED_ANCHORS: TrustAnchorEntry[] = getBundledPems().map((e) => ({
   der: null as unknown as Uint8Array,
 }));
 
+/**
+ * Which bundled CA a TSA anchor label is verified against. A token is
+ * accepted under a label only if it chains to that label's CA (or to a CA
+ * the caller supplied), never to the CA pinned for another label.
+ */
+const TSA_LABEL_CA: Record<'tsa_freetsa' | 'tsa_digicert', { file: string; name: string }> = {
+  tsa_freetsa: { file: 'freetsa.pem', name: 'FreeTSA' },
+  tsa_digicert: { file: 'digicert.pem', name: 'DigiCert' },
+};
+
+type TsaLabel = keyof typeof TSA_LABEL_CA;
+
+const isTsaLabel = (type: unknown): type is TsaLabel => type === 'tsa_freetsa' || type === 'tsa_digicert';
+
+/** Pinned CA DERs keyed by bundled filename. */
+type PinnedAnchors = ReadonlyMap<string, Uint8Array>;
+
 let _anchorsInitialized = false;
-let _anchorDers: Uint8Array[] = [];
+let _anchorDers: PinnedAnchors = new Map();
 
 /**
  * One-time initialization: parse bundled PEMs, extract SKIs, verify pins.
@@ -227,11 +248,11 @@ let _anchorDers: Uint8Array[] = [];
  *   When provided, the production cache is bypassed and the override is used.
  *   Reached only via the `@truetake/verify-aul/testing` subpath export.
  */
-function initTrustAnchors(fingerprintsOverride?: Record<string, string>): Uint8Array[] {
+function initTrustAnchors(fingerprintsOverride?: Record<string, string>): PinnedAnchors {
   if (!fingerprintsOverride && _anchorsInitialized) return _anchorDers;
 
   const fingerprints = fingerprintsOverride ?? TRUST_ANCHOR_FINGERPRINTS;
-  const ders: Uint8Array[] = [];
+  const ders = new Map<string, Uint8Array>();
 
   for (const entry of BUNDLED_ANCHORS) {
     const der = parsePemCert(entry.pem);
@@ -265,7 +286,16 @@ function initTrustAnchors(fingerprintsOverride?: Record<string, string>): Uint8A
     }
 
     entry.der = der;
-    ders.push(der);
+    ders.set(entry.filename, der);
+  }
+
+  for (const [label, { file }] of Object.entries(TSA_LABEL_CA)) {
+    if (!ders.has(file)) {
+      throw new Error(
+        `[verify-aul] No bundled trust anchor ${file} for anchor label ${label}. ` +
+          'Every TSA label must map to a bundled CA.',
+      );
+    }
   }
 
   if (!fingerprintsOverride) {
@@ -333,8 +363,10 @@ async function _verifyBundleInternal(
   let rpcUrlUsed = solanaRpcOverride ?? '';
 
   // Initialize trust anchors (throws on pin mismatch)
-  const bundledAnchorDers = initTrustAnchors(options?.trustAnchorFingerprints);
-  const allTrustAnchors: Uint8Array[] = [...bundledAnchorDers, ...(options?.trustAnchors ?? [])];
+  // Each bundled CA is bound to its own TSA label; caller-supplied CAs are
+  // tried under either label once the label's own CA did not verify a token.
+  const pinnedAnchors = initTrustAnchors(options?.trustAnchorFingerprints);
+  const callerAnchors: Uint8Array[] = options?.trustAnchors ?? [];
 
   // Trusted ledger signing keys: pinned, plus any the caller supplied.
   // Throws on a pin mismatch or a malformed caller-supplied key.
@@ -480,10 +512,13 @@ async function _verifyBundleInternal(
     const merkleRoot = bundle.merkle_proof.root;
     const results = await Promise.all(
       bundle.anchors.map((anchor) =>
-        verifyAnchor(anchor, merkleRoot, allTrustAnchors, solanaRpcOverride, solanaSenders),
+        verifyAnchor(anchor, merkleRoot, pinnedAnchors, callerAnchors, solanaRpcOverride, solanaSenders),
       ),
     );
-    for (const { check, rpcUrlUsed: url, tsaGenTime, senderChecked } of results) {
+    for (const { check, rpcUrlUsed: url, tsaGenTime, senderChecked } of mergeIdenticalTsaAnchors(
+      bundle.anchors,
+      results,
+    )) {
       checks.push(check);
       if (url !== undefined) rpcUrlUsed = url;
       if (check.status === 'pass' && tsaGenTime !== undefined) verifiedTsaGenTimes.push(tsaGenTime);
@@ -499,9 +534,12 @@ async function _verifyBundleInternal(
   // -------------------------------------------------------------------------
   // Compute final verdict
   // -------------------------------------------------------------------------
+  // What the bundle says about its own anchors, none of it signed.
+  const producerClaims = describeProducerClaims(bundle);
+
   const hasFailure = checks.some((c) => c.status === 'fail');
   if (hasFailure) {
-    return buildResult('fail', checks, rpcUrlUsed);
+    return { ...buildResult('fail', checks, rpcUrlUsed), producer_claims: producerClaims };
   }
 
   // `pass` needs a Solana anchor from one of the ledger's known wallets. The
@@ -510,12 +548,155 @@ async function _verifyBundleInternal(
   // `buildResult` applies the cap.
   const issuerAnchorMissing = !senderUnchecked && !issuerAnchored;
 
-  // partial = all checks passed, but bundle reported some providers terminal-failed
+  // partial = all checks passed, but bundle reported some providers terminal-failed.
+  // `partial_anchors_reason` is an unsigned producer claim (`producer_claims`).
   if (Array.isArray(bundle.partial_anchors_reason) && bundle.partial_anchors_reason.length > 0) {
-    return buildResult('partial', checks, rpcUrlUsed, issuerAnchorMissing);
+    return {
+      ...buildResult('partial', checks, rpcUrlUsed, issuerAnchorMissing),
+      producer_claims: producerClaims,
+    };
   }
 
-  return buildResult('pass', checks, rpcUrlUsed, issuerAnchorMissing);
+  return {
+    ...buildResult('pass', checks, rpcUrlUsed, issuerAnchorMissing),
+    producer_claims: producerClaims,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Producer claims (unsigned)
+// ---------------------------------------------------------------------------
+
+/** Most characters of one bundle-supplied value shown in a report. */
+const CLAIM_VALUE_MAX_CHARS = 40;
+/** Most bundle-supplied values shown per list in a report. */
+const CLAIM_LIST_MAX = 8;
+
+/** Replace anything outside printable ASCII and cap the length. */
+function sanitizeClaim(value: unknown): string {
+  return String(value)
+    .replace(/[^\x20-\x7e]/g, '?')
+    .slice(0, CLAIM_VALUE_MAX_CHARS);
+}
+
+function capClaims(values: string[]): { shown: string[]; omitted: number } {
+  return {
+    shown: values.slice(0, CLAIM_LIST_MAX),
+    omitted: Math.max(0, values.length - CLAIM_LIST_MAX),
+  };
+}
+
+/**
+ * The anchor providers the bundle names and the failed providers it reports
+ * in `partial_anchors_reason`. Neither is covered by the ledger signature,
+ * so both are claims made by the bundle's producer, not verified facts.
+ * Values are sanitised and capped because they are printed in every report.
+ */
+function describeProducerClaims(
+  bundle: VerificationBundle,
+): NonNullable<VerificationResult['producer_claims']> {
+  const anchors: unknown[] = Array.isArray(bundle.anchors) ? bundle.anchors : [];
+  const providers = capClaims([
+    ...new Set(anchors.map((a) => sanitizeClaim((a as { type?: unknown } | null)?.type))),
+  ]);
+  const rawReasons: unknown[] = Array.isArray(bundle.partial_anchors_reason)
+    ? bundle.partial_anchors_reason
+    : [];
+  const reasons = capClaims(rawReasons.map(sanitizeClaim));
+  const more = (omitted: number) => (omitted > 0 ? ` (and ${omitted} more)` : '');
+
+  const providerText =
+    providers.shown.length > 0 ? providers.shown.join(', ') + more(providers.omitted) : 'none';
+  const reasonText =
+    reasons.shown.length > 0
+      ? `failed providers: ${reasons.shown.join(', ')}${more(reasons.omitted)}`
+      : 'no failed providers';
+
+  return {
+    providers: providers.shown,
+    partial_anchors_reason: reasons.shown,
+    note:
+      "Unsigned claims made by the bundle's producer, not covered by the ledger signature: " +
+      `the bundle names the anchor providers ${providerText} and reports ${reasonText} in partial_anchors_reason. ` +
+      'Only the anchor checks listed are verified; the verdict does not show that any particular provider anchored this bundle.',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Identical TSA tokens count as one check
+// ---------------------------------------------------------------------------
+
+type AnchorResult = Awaited<ReturnType<typeof verifyAnchor>>;
+
+/**
+ * Collapse TSA anchors that carry the same token into one check record.
+ *
+ * Tokens are identified by the SHA-256 of the TSTInfo octets the TSA signed
+ * (`tstInfoSha256`), never by the bundle's bytes: the token parser accepts
+ * other base64 and BER encodings and ignores bytes after the DER, so one
+ * token can be written many ways. Within a label, copies merge into one
+ * record at the first copy's position, which passes only if every copy
+ * passed. Across labels, one token cannot come from two authorities: a
+ * later label's passing record for a token that already passed fails.
+ * Results without a digest (unreadable tokens), Solana and unknown anchors
+ * stay one-for-one.
+ */
+function mergeIdenticalTsaAnchors(anchors: unknown[], results: AnchorResult[]): AnchorResult[] {
+  const groups = new Map<string, AnchorResult[]>();
+  const order: (AnchorResult | { groupKey: string })[] = [];
+  results.forEach((result, i) => {
+    const type = (anchors[i] as { type?: unknown } | null)?.type;
+    if (!isTsaLabel(type) || result.tstInfoSha256 === undefined) {
+      order.push(result);
+      return;
+    }
+    const key = `${type}\0${result.tstInfoSha256}`;
+    const group = groups.get(key);
+    if (group) {
+      group.push(result);
+    } else {
+      groups.set(key, [result]);
+      order.push({ groupKey: key });
+    }
+  });
+
+  const merged: AnchorResult[] = order.map((entry) => {
+    if (!('groupKey' in entry)) return entry;
+    const group = groups.get(entry.groupKey)!;
+    const failing = group.find((r) => r.check.status !== 'pass');
+    const base = failing ?? group[0]!;
+    if (group.length === 1) return base;
+    const label = base.check.check.slice(ANCHOR_CHECK_PREFIX.length);
+    const note = `${group.length} identical ${label} anchors counted as one check`;
+    return {
+      ...base,
+      check: { ...base.check, details: base.check.details ? `${base.check.details}; ${note}` : note },
+      tsaGenTime: failing ? undefined : base.tsaGenTime,
+    };
+  });
+
+  // One token, two labels: only reachable through a caller-supplied CA.
+  const passedUnder = new Map<string, string>();
+  return merged.map((result) => {
+    const digest = result.tstInfoSha256;
+    const label = result.check.check.slice(ANCHOR_CHECK_PREFIX.length);
+    if (digest === undefined || result.check.status !== 'pass' || !isTsaLabel(label)) return result;
+    const first = passedUnder.get(digest);
+    if (first === undefined) {
+      passedUnder.set(digest, label);
+      return result;
+    }
+    if (first === label) return result;
+    return {
+      ...result,
+      check: {
+        check: result.check.check,
+        status: 'fail',
+        details: `the same token already verified as ${ANCHOR_CHECK_PREFIX}${first}; one token cannot come from two timestamping authorities`,
+      },
+      tsaGenTime: undefined,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +706,8 @@ async function _verifyBundleInternal(
 async function verifyAnchor(
   anchor: Anchor,
   merkleRoot: string,
-  trustAnchors: Uint8Array[],
+  pinnedAnchors: PinnedAnchors,
+  callerAnchors: Uint8Array[],
   solanaRpcOverride: string | undefined,
   solanaSenders: (cluster: string) => ReadonlySet<string> | undefined,
 ): Promise<{
@@ -534,6 +716,8 @@ async function verifyAnchor(
   tsaGenTime?: Date;
   /** Solana only: the fee payer was checked against a known wallet set. */
   senderChecked?: boolean;
+  /** TSA only: SHA-256 of the signed TSTInfo, used to merge identical tokens. */
+  tstInfoSha256?: string;
 }> {
   const checkName = `${ANCHOR_CHECK_PREFIX}${String((anchor as { type?: unknown } | null)?.type)}`;
   if (anchor === null || typeof anchor !== 'object') {
@@ -600,25 +784,52 @@ async function verifyAnchor(
     }
   }
 
-  if (anchor.type === 'tsa_freetsa' || anchor.type === 'tsa_digicert') {
+  if (isTsaLabel(anchor.type)) {
     const tsaAnchor = anchor as TsaAnchor;
+    const { file, name } = TSA_LABEL_CA[anchor.type];
     try {
-      const result = await verifyTsaToken(tsaAnchor.token, merkleRoot, trustAnchors);
+      // A throw from either attempt counts as that attempt's error, so a
+      // throw against the pinned CA still lets the caller's CAs be tried.
+      const attempt = async (anchorsToTry: Uint8Array[]): Promise<TsaVerifyResult> => {
+        try {
+          return await verifyTsaToken(tsaAnchor.token, merkleRoot, anchorsToTry);
+        } catch (err) {
+          return { verified: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      };
+      const genTimeText = (r: TsaVerifyResult) =>
+        r.genTime ? `genTime=${r.genTime.toISOString()} ` : '';
+
+      const own = await attempt([pinnedAnchors.get(file)!]);
+      if (own.verified) {
+        return {
+          check: { check: checkName, status: 'pass', details: `${genTimeText(own)}ca=${file} (pinned)` },
+          // The CA-signed time from the token itself — never the bundle's
+          // `external_timestamp`, which is whatever the bundle author wrote.
+          tsaGenTime: own.genTime,
+          tstInfoSha256: own.tstInfoSha256,
+        };
+      }
+
+      const caller = callerAnchors.length > 0 ? await attempt(callerAnchors) : undefined;
+      if (caller?.verified) {
+        return {
+          check: { check: checkName, status: 'pass', details: `${genTimeText(caller)}ca=caller-supplied` },
+          tsaGenTime: caller.genTime,
+          tstInfoSha256: caller.tstInfoSha256 ?? own.tstInfoSha256,
+        };
+      }
+
       return {
-        check: result.verified
-          ? {
-              check: checkName,
-              status: 'pass',
-              details: result.genTime ? `genTime=${result.genTime.toISOString()}` : undefined,
-            }
-          : {
-              check: checkName,
-              status: 'fail',
-              details: result.error ?? 'TSA token verification failed',
-            },
-        // The CA-signed time from the token itself — never the bundle's
-        // `external_timestamp`, which is whatever the bundle author wrote.
-        tsaGenTime: result.verified ? result.genTime : undefined,
+        check: {
+          check: checkName,
+          status: 'fail',
+          details:
+            `not verified against the CA pinned for ${anchor.type} (${name}, ${file}): ` +
+            `${own.error ?? 'TSA token verification failed'}` +
+            (caller ? `; caller-supplied CAs: ${caller.error ?? 'TSA token verification failed'}` : ''),
+        },
+        tstInfoSha256: own.tstInfoSha256 ?? caller?.tstInfoSha256,
       };
     } catch (err) {
       return {

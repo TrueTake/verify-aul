@@ -34,6 +34,8 @@ export interface JsonReport {
   verdict: string;
   rpc_endpoint_used: string;
   checks: Array<{ check: string; status: string; details?: string }>;
+  /** The bundle's unsigned claims about its anchors (see VerificationResult). */
+  producer_claims?: VerificationResult['producer_claims'];
 }
 
 export function formatJson(
@@ -55,6 +57,7 @@ export function formatJson(
       return entry;
     }),
   };
+  if (result.producer_claims !== undefined) report.producer_claims = result.producer_claims;
   return JSON.stringify(report, null, 2);
 }
 
@@ -125,6 +128,13 @@ export function formatText(
 
   if (result.checks.length === 0) {
     lines.push('  (no checks recorded)');
+  }
+
+  // Never shortened: it says what the verdict does not cover.
+  if (result.producer_claims) {
+    lines.push('');
+    lines.push('Producer claims (unsigned):');
+    lines.push(`  ${result.producer_claims.note}`);
   }
 
   return lines.join('\n');
