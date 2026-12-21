@@ -5,7 +5,6 @@
  * step names.
  */
 
-import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { verifyBundle } from '../core.js';
@@ -22,6 +21,8 @@ import type {
   VerificationResult,
   Verdict,
 } from '../types.js';
+
+import { readCappedTextFile, type ReadError } from './read-capped-file.js';
 
 // ---------------------------------------------------------------------------
 // Option surface
@@ -61,43 +62,12 @@ interface FieldVerdictReport {
 // Constants
 // ---------------------------------------------------------------------------
 
-/** 10 MB cap on bundle + disclosure JSON reads (spec §10.10). */
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const BASE64URL_SALT_RE = /^[A-Za-z0-9_-]{22}$/;
 
 // ---------------------------------------------------------------------------
 // Small I/O helpers
 // ---------------------------------------------------------------------------
-
-type ReadError = { error: string; exitCode: 1 | 2 };
-
-/** Stat + read a UTF-8 text file, enforcing the 10 MB size cap per §10.10. */
-async function readCappedTextFile(
-  label: string,
-  path: string,
-): Promise<{ body: string } | ReadError> {
-  const absPath = resolve(path);
-  let stats: Awaited<ReturnType<typeof stat>>;
-  try {
-    stats = await stat(absPath);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { error: `could not stat ${label} file: ${msg}`, exitCode: 2 };
-  }
-  if (stats.size > MAX_FILE_SIZE_BYTES) {
-    return {
-      error: `${label} file exceeds 10 MB cap (${stats.size} bytes); refusing to read`,
-      exitCode: 2,
-    };
-  }
-  try {
-    return { body: await readFile(absPath, 'utf-8') };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { error: `could not read ${label} file: ${msg}`, exitCode: 2 };
-  }
-}
 
 async function readJsonFile(
   label: string,

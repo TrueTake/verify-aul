@@ -5,14 +5,16 @@
  * must carry a server signature by a trusted key); the
  * label ("bundle" / "proof") is only used to style the report output and the
  * usage hint in error messages.
+ *
+ * The input file is capped at 10 MB and refused before it is parsed (spec §10.10).
  */
 
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { verifyBundle } from '../core.js';
 import type { SigningKey, VerificationBundle, VerifyOptions } from '../types.js';
 
+import { readCappedTextFile } from './read-capped-file.js';
 import { formatJson, formatText } from './report.js';
 
 export interface VerifyCommandOptions {
@@ -33,16 +35,14 @@ export async function runVerifyCommand(
 ): Promise<void> {
   const absPath = resolve(opts.filePath);
 
-  let raw: string;
-  try {
-    raw = await readFile(absPath, 'utf-8');
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+  const read = await readCappedTextFile(label, opts.filePath);
+  if ('error' in read) {
     process.stderr.write(
-      `Error: could not read file: ${msg}\nUsage: verify-aul ${label} <file.json> [--signing-keys <path>] [--solana-anchor-wallets <addr[,addr...]>] [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]\n`,
+      `Error: ${read.error}\nUsage: verify-aul ${label} <file.json> [--signing-keys <path>] [--solana-anchor-wallets <addr[,addr...]>] [--trust-anchors <path>] [--solana-rpc <url>] [--json] [--verbose]\n`,
     );
-    process.exit(2);
+    process.exit(read.exitCode);
   }
+  const raw = read.body;
 
   let bundle: VerificationBundle;
   try {

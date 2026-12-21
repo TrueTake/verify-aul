@@ -9,7 +9,9 @@
  * this automatically. The CLI subcommand only affects the report label.
  */
 
-import { resolve, dirname } from 'node:path';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -25,10 +27,17 @@ vi.mock('../core.js', () => ({
   verifyBundle: vi.fn(),
 }));
 
+// Pass-through, so one test can grow a file between its stat and its read.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, stat: vi.fn(actual.stat) };
+});
+
 import { FIXTURES_SIGNING_KEYS } from '../../spec/fixtures-trust-anchors/signing-keys.js';
 import { verifyBundle } from '../core.js';
 import type { VerificationResult } from '../types.js';
 import { captureRun } from './__test-utils__/capture-run.js';
+import { MAX_INPUT_FILE_BYTES } from './read-capped-file.js';
 import type { JsonReport } from './report.js';
 import { runProofCommand } from './verify-proof.js';
 
@@ -58,6 +67,21 @@ const TIER1_FAIL_RESULT: VerificationResult = {
     },
   ],
 };
+
+/**
+ * A file of exactly `size` bytes: `json` is `{}` padded with spaces, `garbage`
+ * does not parse.
+ */
+async function writeSizedFile(dir: string, size: number, kind: 'json' | 'garbage'): Promise<string> {
+  const buf = Buffer.alloc(size, kind === 'json' ? ' ' : 'x');
+  if (kind === 'json') {
+    buf.write('{', 0);
+    buf.write('}', size - 1);
+  }
+  const path = join(dir, 'proof.json');
+  await writeFile(path, buf);
+  return path;
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -205,7 +229,9 @@ describe('verify-proof CLI', () => {
 
       expect(result.exitCode).toBe(2);
       expect(result.stderr).toContain('Error');
+      expect(result.stderr).toContain('could not stat proof file');
       expect(result.stderr).toContain('Usage');
+      expect(verifyBundle).not.toHaveBeenCalled();
     });
   });
 
@@ -344,6 +370,65 @@ describe('verify-proof CLI', () => {
         expect.any(Object),
         expect.objectContaining({ solanaRpcUrl: customRpc }),
       );
+    });
+  });
+
+  describe('10 MB input cap', () => {
+    let dir: string;
+
+    beforeEach(async () => {
+      dir = await mkdtemp(join(tmpdir(), 'verify-aul-cap-'));
+    });
+
+    afterEach(async () => {
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const run = (filePath: string) =>
+      captureRun(() => runProofCommand({ filePath, json: false, verbose: false }));
+
+    it.each([
+      ['just under', 10_485_759],
+      ['exactly at', 10_485_760],
+    ])('accepts a file %s the limit (%i bytes)', async (_name, size) => {
+      expect(MAX_INPUT_FILE_BYTES).toBe(10_485_760);
+      vi.mocked(verifyBundle).mockResolvedValue(TIER1_PASS_RESULT);
+
+      const result = await run(await writeSizedFile(dir, size, 'json'));
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(verifyBundle).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a file just over the limit before parsing it', async () => {
+      const result = await run(await writeSizedFile(dir, 10_485_761, 'garbage'));
+
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain('proof file exceeds 10 MB cap (10485761 bytes)');
+      expect(result.stderr).toContain('Usage');
+      expect(result.stderr).not.toContain('not valid JSON');
+      expect(verifyBundle).not.toHaveBeenCalled();
+    });
+
+    it('refuses a file that grows past the limit after its size is checked', async () => {
+      const filePath = await writeSizedFile(dir, 10_485_760, 'json');
+      const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      vi.mocked(stat).mockImplementationOnce(async (path) => {
+        const stats = await actual.stat(path);
+        await actual.appendFile(path, '  ');
+        return stats;
+      });
+
+      const result = await run(filePath);
+
+      expect(stat).toHaveBeenCalledTimes(1);
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain(
+        'proof file exceeds 10 MB cap (more than 10485760 bytes read)',
+      );
+      expect(result.stderr).toContain('Usage');
+      expect(verifyBundle).not.toHaveBeenCalled();
     });
   });
 });

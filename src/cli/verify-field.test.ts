@@ -10,7 +10,7 @@
  * self-contained and readable.
  */
 
-import { writeFile, unlink, mkdtemp, rm } from 'node:fs/promises';
+import { writeFile, unlink, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1071,6 +1071,47 @@ describe('verify-field CLI', () => {
       expect(result.exitCode).toBe(2);
       expect(result.stderr).toMatch(/10 MB cap/);
       await rm(dir, { recursive: true });
+    });
+  });
+
+  describe('10 MB input cap', () => {
+    /** Run on a passing pair whose bundle file is space-padded to `size` bytes. */
+    const runWithBundleOfSize = async (size: number) => {
+      const { bundle, disclosure } = makePassFixtures();
+      const { dir, bundlePath, disclosurePath } = await writeFixtures(bundle, disclosure);
+      await writeFile(bundlePath, JSON.stringify(bundle).padEnd(size, ' '), 'utf-8');
+      expect((await stat(bundlePath)).size).toBe(size);
+
+      const result = await captureRun(() =>
+        runVerifyFieldCommand({
+          bundlePath,
+          disclosurePath,
+          candidate: 'alice@example.com',
+          candidateFile: null,
+          json: true,
+          verbose: false,
+        }),
+      );
+      await rm(dir, { recursive: true });
+      return result;
+    };
+
+    it('accepts a bundle file of exactly 10,485,760 bytes', async () => {
+      vi.mocked(verifyBundle).mockResolvedValue(PASS_BUNDLE_RESULT);
+
+      const result = await runWithBundleOfSize(10_485_760);
+
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout).verdict).toBe('pass');
+      expect(result.stderr).toBe('');
+    });
+
+    it('refuses a bundle file of 10,485,761 bytes', async () => {
+      const result = await runWithBundleOfSize(10_485_761);
+
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain('bundle file exceeds 10 MB cap');
+      expect(verifyBundle).not.toHaveBeenCalled();
     });
   });
 });
