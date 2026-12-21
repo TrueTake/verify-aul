@@ -13,6 +13,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **New `producer_claims` on the result, and a "Producer claims (unsigned)" line in every report.** It lists the anchor providers the bundle names and its `partial_anchors_reason`, sanitised and capped, with a sentence saying both are unsigned claims made by the bundle's producer. The CLI text and JSON output and the hosted page print it. The verdict rules are unchanged.
 - **The hosted page's PASS label** now reads "every anchor in the bundle verified" instead of "all anchors verified".
 
+### Fixed
+
+- **`bundle` and `proof` refuse a file over 10 MB.** They read the whole file without a limit, against spec § 10.10. A file over 10,485,760 bytes now exits 2 with `<label> file exceeds 10 MB cap` before it is parsed or verified. The limit counts the bytes actually read, so a file that grows after its size is checked is still refused; `verify-field` gets the same tighter read. A missing file now reports `could not stat <label> file` instead of `could not read file`.
+
 ## [3.0.1] — 2026-12-10
 
 ### Fixed
