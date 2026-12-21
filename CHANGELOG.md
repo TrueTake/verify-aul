@@ -13,6 +13,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **New `producer_claims` on the result, and a "Producer claims (unsigned)" line in every report.** It lists the anchor providers the bundle names and its `partial_anchors_reason`, sanitised and capped, with a sentence saying both are unsigned claims made by the bundle's producer. The CLI text and JSON output and the hosted page print it. The verdict rules are unchanged.
 - **The hosted page's PASS label** now reads "every anchor in the bundle verified" instead of "all anchors verified".
 
+### Fixed
+
+- **The hosted page stops when the custom Solana RPC URL is invalid.** A malformed or non-`https:` URL showed an error, then verified against the default endpoint and replaced the error with a verdict. No verification runs now until the URL is corrected or cleared and the bundle is dropped or picked again.
+- **The hosted page shows only the latest attempt's result, and the same file can be picked twice in a row.** A slower earlier attempt could overwrite a newer result or error.
+
 ## [3.0.1] — 2026-12-10
 
 ### Fixed

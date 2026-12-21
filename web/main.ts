@@ -13,10 +13,15 @@ import { verifyBundle, type VerificationBundle } from '../src/index.js';
 import { wireBundleInput } from './bundle-input.js';
 import { renderError, renderReport } from './verification-report.js';
 
-function getOverrideRpcUrl(): string | undefined {
+type RpcOverride =
+  | { kind: 'default' }
+  | { kind: 'custom'; url: string }
+  | { kind: 'invalid'; message: string };
+
+function readRpcOverride(): RpcOverride {
   const input = document.getElementById('solana-rpc') as HTMLInputElement | null;
   const value = input?.value.trim();
-  if (!value) return undefined;
+  if (!value) return { kind: 'default' };
   // Reject non-https URLs — the static CSP's connect-src tolerates https:,
   // but we don't want http: / javascript: / data: slipping through to
   // the verifier where they'd trigger network errors or worse.
@@ -25,18 +30,26 @@ function getOverrideRpcUrl(): string | undefined {
     if (url.protocol !== 'https:') {
       throw new Error('URL must use https://');
     }
-    return url.toString();
+    return { kind: 'custom', url: url.toString() };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    renderError(`Invalid Solana RPC URL: ${msg}`);
-    return undefined;
+    return { kind: 'invalid', message: `Invalid Solana RPC URL: ${msg}` };
   }
 }
 
-async function onBundle(bundle: VerificationBundle): Promise<void> {
+async function onBundle(bundle: VerificationBundle, isLatest: () => boolean): Promise<void> {
   try {
-    const solanaRpcUrl = getOverrideRpcUrl();
-    const result = await verifyBundle(bundle, solanaRpcUrl ? { solanaRpcUrl } : undefined);
+    const override = readRpcOverride();
+    if (override.kind === 'invalid') {
+      // Falling through would verify against an endpoint the user did not choose.
+      renderError(override.message);
+      return;
+    }
+    const result = await verifyBundle(
+      bundle,
+      override.kind === 'custom' ? { solanaRpcUrl: override.url } : undefined,
+    );
+    if (!isLatest()) return;
     renderReport(result);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -45,14 +58,15 @@ async function onBundle(bundle: VerificationBundle): Promise<void> {
     // no remote telemetry.
     // eslint-disable-next-line no-console
     console.error('[verify-aul] verification threw:', err);
+    if (!isLatest()) return;
     renderError(msg);
   }
 }
 
 function init(): void {
   wireBundleInput({
-    onBundle: (bundle) => {
-      void onBundle(bundle);
+    onBundle: (bundle, isLatest) => {
+      void onBundle(bundle, isLatest);
     },
     onError: (message) => {
       renderError(message);
