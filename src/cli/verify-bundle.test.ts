@@ -151,6 +151,34 @@ describe('verify-bundle CLI', () => {
       const parsed = JSON.parse(result.stdout);
       expect(parsed.input).toBe(filePath);
     });
+
+    it('JSON and text output carry the producer claims, unshortened', async () => {
+      const note =
+        "Unsigned claims made by the bundle's producer, not covered by the ledger signature: the bundle names the anchor providers tsa_freetsa, solana and reports no failed providers in partial_anchors_reason. Only the anchor checks listed are verified; the verdict does not show that any particular provider anchored this bundle.";
+      const producer_claims = {
+        providers: ['tsa_freetsa', 'solana'],
+        partial_anchors_reason: [],
+        note,
+      };
+      vi.mocked(verifyBundle).mockResolvedValue({ ...PASS_RESULT, producer_claims });
+      const filePath = resolve(FIXTURES_DIR, 'tier2-bundle-pass.json');
+
+      const json = await captureRun(() => runBundleCommand({ filePath, json: true, verbose: false }));
+      const parsed = JSON.parse(json.stdout) as JsonReport;
+      expect(parsed.producer_claims).toEqual(producer_claims);
+
+      const text = await captureRun(() => runBundleCommand({ filePath, json: false, verbose: false }));
+      expect(text.stdout).toContain('Producer claims (unsigned):');
+      expect(text.stdout).toContain(`  ${note}`);
+    });
+
+    it('JSON omits producer_claims when the verifier set none', async () => {
+      vi.mocked(verifyBundle).mockResolvedValue(PASS_RESULT);
+      const filePath = resolve(FIXTURES_DIR, 'tier2-bundle-pass.json');
+
+      const result = await captureRun(() => runBundleCommand({ filePath, json: true, verbose: false }));
+      expect(JSON.parse(result.stdout)).not.toHaveProperty('producer_claims');
+    });
   });
 
   describe('Tampered fixture → exit 1', () => {

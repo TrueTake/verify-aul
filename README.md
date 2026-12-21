@@ -9,7 +9,7 @@ A **verification bundle** is the evidence envelope for a single AUL event:
 - Canonical event fields (who did what, when, with which artifact hashes) — Tier 2 bundles only.
 - The ledger server's Ed25519 signature over the event hash.
 - A Merkle inclusion proof tying the event to a batch root.
-- RFC 3161 TSA tokens from two independent timestamping authorities (FreeTSA + DigiCert) over the batch root.
+- RFC 3161 TSA tokens over the batch root, each labelled with the authority that issued it (FreeTSA or DigiCert). A token is accepted under a label only if it chains to the CA pinned for that authority (or to a CA you supply with `--trust-anchors`). The bundle chooses which anchors to include: a pass does not show that both authorities timestamped it.
 - A Solana memo transaction carrying the batch root.
 
 This package runs the verification checks locally and returns a `pass` / `partial` / `fail` verdict.
@@ -20,12 +20,14 @@ This package runs the verification checks locally and returns a `pass` / `partia
 
 - the event hash was signed by a TrueTake ledger signing key **pinned in this package** (`src/trust-anchors/signing-keys.ts`) — not by a key the bundle supplies — and the bundle was timestamped while that key was valid;
 - for a Tier 2 bundle, the event fields hash to that event hash;
-- the hash is included in a Merkle root that every anchor in the bundle attests to, with each TSA token's signer chaining to a pinned CA;
+- the hash is included in a Merkle root that every anchor in the bundle attests to, with each TSA token's signer chaining to the CA pinned for the authority its label names;
 - at least one of those anchors is a Solana transaction signed by TrueTake's anchoring wallet, **pinned in this package** (`src/trust-anchors/solana-wallets.ts`).
 
 The signature is what makes the event TrueTake's. The anchors on their own only show that some hash existed at some time: anyone can have any hash timestamped. A bundle with no signature, or signed by any other key, is `fail` regardless of its anchors.
 
-The Solana anchor is what makes the *anchoring* TrueTake's. The signature covers only the event hash, so someone holding a genuine signed bundle could swap in a Merkle proof and a public-TSA timestamp of their own making, and every check would still pass. They cannot make TrueTake's wallet sign their root. So a bundle with nothing wrong with it but no Solana anchor from the pinned wallet is **`partial`, not `pass`**: the report carries an `issuer_anchor` entry saying the anchoring is not tied to the ledger's anchoring wallet. `partial` is also the verdict for a bundle still awaiting anchoring, or one that says an anchor provider failed.
+The Solana anchor is what makes the *anchoring* TrueTake's. The signature covers only the event hash, so someone holding a genuine signed bundle could swap in a Merkle proof and a public-TSA timestamp of their own making, and every check would still pass. They cannot make TrueTake's wallet sign their root. So a bundle with nothing wrong with it but no Solana anchor from the pinned wallet is **`partial`, not `pass`**: the report carries an `issuer_anchor` entry saying the anchoring is not tied to the ledger's anchoring wallet. `partial` is also the verdict for a bundle still awaiting anchoring, or one that says an anchor provider failed (its `partial_anchors_reason`).
+
+`partial_anchors_reason` and the list of anchor providers are claims made by the bundle's producer. The signature does not cover them, so removing an anchor or editing that list changes no check: a bundle with its DigiCert anchor removed and an empty `partial_anchors_reason` is still `pass` if what remains verifies. Every report says so in a "Producer claims (unsigned)" line. Anchors that carry the same signed TSA token count as one check, however the copies are encoded, and one token cannot pass under two labels.
 
 The keys ship in the package, so verification needs no key lookup and no call to TrueTake. The cost is that a key rotation needs a package update: a verifier older than the rotation rejects bundles signed by the new key.
 

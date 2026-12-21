@@ -109,6 +109,8 @@ export interface VerificationBundle {
    * Lists anchor provider names that terminal-failed after retries.
    * Present (possibly empty []) on confirmed/partial bundles.
    * Empty → fully confirmed. Non-empty → partial.
+   * An unsigned claim made by the bundle's producer: the ledger signature
+   * does not cover it, so it is reported back in `producer_claims`.
    */
   partial_anchors_reason?: string[];
 }
@@ -132,6 +134,19 @@ export interface VerificationResult {
   checks: Check[];
   /** Solana RPC URL actually used during verification (always set, even if Solana not in bundle). */
   rpc_endpoint_used: string;
+  /**
+   * What the bundle says about its own anchors: the anchor providers it
+   * names and the failed providers in its `partial_anchors_reason`. These
+   * values come from the bundle, are not covered by the ledger signature and
+   * are not verified; `note` says so in one sentence every report prints.
+   * Values are sanitised (printable ASCII, at most 40 characters, at most 8
+   * per list). Set on every result that reached the anchor checks.
+   */
+  producer_claims?: {
+    providers: string[];
+    partial_anchors_reason: string[];
+    note: string;
+  };
 }
 
 // ---------------------------------------------------------------------------

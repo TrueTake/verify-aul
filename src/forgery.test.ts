@@ -23,7 +23,7 @@ import { describe, expect, it } from 'vitest';
 
 import { verifyBundle } from './core.js';
 import { SIGNING_KEYS } from './trust-anchors/signing-keys.js';
-import { parsePemCert } from './tsa.js';
+import { parsePemCert, verifyTsaToken } from './tsa.js';
 import type { VerificationBundle, VerificationResult } from './types.js';
 import { buildFixturesCa, signFixturesTimeStampToken } from '../spec/tools/fixtures-ca.js';
 import {
@@ -260,6 +260,11 @@ describe('forgery: stripped signatures', () => {
 // A TSA anchor must come from a pinned TSA
 // ---------------------------------------------------------------------------
 
+/** The same token with one 0x00 byte appended after its DER, re-encoded. */
+function withTrailingByte(tokenBase64: string): string {
+  return Buffer.concat([Buffer.from(tokenBase64, 'base64'), Buffer.from([0])]).toString('base64');
+}
+
 describe('forgery: timestamp tokens from a self-made CA', () => {
   // The bundle is validly signed (LEDGER_KEY is opted in), so the TSA anchor
   // is the only thing that can fail.
@@ -303,6 +308,84 @@ describe('forgery: timestamp tokens from a self-made CA', () => {
       trustAnchors: [parsePemCert(ca.caCertPem)],
     });
     expect(result.verdict).toBe('pass');
+    const anchor = result.checks.find((c) => c.check === 'anchor:tsa_digicert');
+    expect(anchor?.status).toBe('pass');
+    expect(anchor?.details).toContain('ca=caller-supplied');
+  });
+
+  it('a caller-supplied CA verifies the token under the other TSA label too, and says so', async () => {
+    const { bundle: original, ca } = await bundleWithSelfMadeToken();
+    const bundle = {
+      ...original,
+      anchors: original.anchors!.map((a) => ({ ...a, type: 'tsa_freetsa' as const })),
+    };
+    const result = await verifyBundle(bundle, {
+      ...trusted,
+      trustAnchors: [parsePemCert(ca.caCertPem)],
+    });
+    expect(result.verdict).toBe('pass');
+    expect(result.checks.find((c) => c.check === 'anchor:tsa_freetsa')?.details).toContain(
+      'ca=caller-supplied',
+    );
+  });
+
+  it('one token under both TSA labels fails, even when the second copy is encoded differently', async () => {
+    const { bundle: original, ca } = await bundleWithSelfMadeToken();
+    const first = original.anchors![0]! as { type: 'tsa_digicert'; token: string; external_timestamp: string };
+    const bundle = {
+      ...original,
+      anchors: [
+        { ...first, type: 'tsa_freetsa' as const },
+        { ...first, token: withTrailingByte(first.token) },
+      ],
+    };
+    const result = await verifyBundle(bundle, {
+      ...trusted,
+      trustAnchors: [parsePemCert(ca.caCertPem)],
+    });
+    expect(result.verdict).toBe('fail');
+    expect(result.checks.find((c) => c.check === 'anchor:tsa_freetsa')?.status).toBe('pass');
+    const second = result.checks.find((c) => c.check === 'anchor:tsa_digicert');
+    expect(second?.status).toBe('fail');
+    expect(second?.details).toContain('one token cannot come from two timestamping authorities');
+  });
+
+  it('identifies a token by its signed TSTInfo, not by its encoding', async () => {
+    const ca = await buildFixturesCa();
+    const token = await signFixturesTimeStampToken(ca, FORGED_ROOT);
+    // Minting is deterministic, so a second token needs different content.
+    const other = await signFixturesTimeStampToken(ca, 'ab'.repeat(32));
+    const anchors = [parsePemCert(ca.caCertPem)];
+
+    const a = await verifyTsaToken(token.tokenBase64Der, FORGED_ROOT, anchors);
+    const b = await verifyTsaToken(withTrailingByte(token.tokenBase64Der), FORGED_ROOT, anchors);
+    const c = await verifyTsaToken(other.tokenBase64Der, 'ab'.repeat(32), anchors);
+
+    expect(a.verified).toBe(true);
+    expect(b.verified).toBe(true);
+    expect(a.tstInfoSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(b.tstInfoSha256).toBe(a.tstInfoSha256);
+    expect(c.tstInfoSha256).not.toBe(a.tstInfoSha256);
+  });
+
+  it('a token whose signed TSTInfo was altered fails the signature check', async () => {
+    const ca = await buildFixturesCa();
+    const token = await signFixturesTimeStampToken(ca, FORGED_ROOT);
+    const der = Buffer.from(token.tokenBase64Der, 'base64');
+    // Change one digit of the GeneralizedTime genTime (tag 0x18) inside the
+    // TSTInfo: outside the messageImprint, so only the signature can catch it.
+    const genTimeAt = der.findIndex(
+      (byte, i) => byte === 0x18 && der[i + 1]! >= 15 && der[i + 1]! < 30 && der[i + 1 + der[i + 1]!] === 0x5a,
+    );
+    expect(genTimeAt).toBeGreaterThan(0);
+    const digitAt = genTimeAt + 2 + 3; // a year digit
+    der[digitAt] = der[digitAt] === 0x30 ? 0x31 : 0x30;
+
+    const result = await verifyTsaToken(der.toString('base64'), FORGED_ROOT, [
+      parsePemCert(ca.caCertPem),
+    ]);
+    expect(result.verified).toBe(false);
+    expect(result.error).toMatch(/CMS signature verification failed/);
   });
 
   it('a self-made token cannot backdate a bundle into a retired key window', async () => {

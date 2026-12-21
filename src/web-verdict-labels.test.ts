@@ -84,7 +84,9 @@ function render(verdict: VerificationResult['verdict']): FakeElement {
 describe('hosted verifier verdict labels', () => {
   it('PASS says who signed and that the anchors verified', () => {
     const el = render('pass');
-    expect(el.textContent).toBe('PASS — signed by TrueTake’s ledger key; all anchors verified');
+    expect(el.textContent).toBe(
+      'PASS — signed by TrueTake’s ledger key; every anchor in the bundle verified',
+    );
     expect(el.dataset['verdict']).toBe('pass');
   });
 
@@ -146,5 +148,32 @@ describe('hosted verifier verdict labels', () => {
     const row = elements['checks']!.children[index]!;
     expect(row.children[0]).toMatchObject({ textContent: 'skip', dataset: { status: 'skip' } });
     expect(row.children[1]!.children.map((c) => c.textContent)).toEqual(['anchor:solana', details]);
+  });
+});
+
+describe('hosted verifier producer claims', () => {
+  const note =
+    "Unsigned claims made by the bundle's producer, not covered by the ledger signature: the bundle names the anchor providers tsa_freetsa and reports no failed providers in partial_anchors_reason. Only the anchor checks listed are verified; the verdict does not show that any particular provider anchored this bundle.";
+
+  it('prints the unsigned-claims note as plain text when the element is present', () => {
+    elements['producer-claims'] = fakeElement();
+    renderReport({
+      verdict: 'pass',
+      rpc_endpoint_used: '',
+      checks: [{ check: 'server_signature', status: 'pass' }],
+      producer_claims: { providers: ['tsa_freetsa'], partial_anchors_reason: [], note },
+    });
+    expect(elements['producer-claims']!.textContent).toBe(note);
+    expect(elements['producer-claims']!.innerHTML).toBe('');
+  });
+
+  it('still renders the verdict when the page has no producer-claims element', () => {
+    renderReport({
+      verdict: 'pass',
+      rpc_endpoint_used: '',
+      checks: [{ check: 'server_signature', status: 'pass' }],
+      producer_claims: { providers: ['tsa_freetsa'], partial_anchors_reason: [], note },
+    });
+    expect(elements['verdict']!.dataset['verdict']).toBe('pass');
   });
 });
