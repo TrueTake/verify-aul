@@ -15,6 +15,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Fixed
 
+- **The hosted page stops when the custom Solana RPC URL is invalid.** A malformed or non-`https:` URL showed an error, then verified against the default endpoint and replaced the error with a verdict. No verification runs now until the URL is corrected or cleared and the bundle is dropped or picked again.
+- **The hosted page shows only the latest attempt's result, and the same file can be picked twice in a row.** A slower earlier attempt could overwrite a newer result or error.
 - **`bundle` and `proof` refuse a file over 10 MB.** They read the whole file without a limit, against spec § 10.10. A file over 10,485,760 bytes now exits 2 with `<label> file exceeds 10 MB cap` before it is parsed or verified. The limit counts the bytes actually read, so a file that grows after its size is checked is still refused; `verify-field` gets the same tighter read. A missing file now reports `could not stat <label> file` instead of `could not read file`.
 
 ## [3.0.1] — 2026-12-10

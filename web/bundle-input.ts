@@ -10,8 +10,12 @@ import type { VerificationBundle } from '../src/index.js';
 
 const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 
+// Counts the files the user has dropped or picked.
+let latestAttempt = 0;
+
 export interface BundleInputHandler {
-  onBundle: (bundle: VerificationBundle) => void;
+  /** `isLatest` turns false once the user drops or picks another file. */
+  onBundle: (bundle: VerificationBundle, isLatest: () => boolean) => void;
   onError: (message: string) => void;
 }
 
@@ -52,6 +56,9 @@ export function wireBundleInput(handler: BundleInputHandler): void {
 
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
+    // Browsers fire no `change` event when the file picked is the one still
+    // selected, and a user who corrects the RPC URL picks the same bundle again.
+    fileInput.value = '';
     if (file) {
       void handleFile(file, handler, dropZone);
     }
@@ -63,6 +70,11 @@ async function handleFile(
   handler: BundleInputHandler,
   dropZone: HTMLElement,
 ): Promise<void> {
+  // Numbered before the file is read, so the order is that of the user's
+  // actions and not of how fast each file reads.
+  const attempt = ++latestAttempt;
+  const isLatest = () => attempt === latestAttempt;
+
   dropZone.setAttribute('aria-invalid', 'false');
 
   if (file.size > MAX_BYTES) {
@@ -75,10 +87,12 @@ async function handleFile(
   try {
     raw = await file.text();
   } catch (err) {
+    if (!isLatest()) return;
     dropZone.setAttribute('aria-invalid', 'true');
     handler.onError(`Could not read file: ${errMsg(err)}`);
     return;
   }
+  if (!isLatest()) return;
 
   let parsed: unknown;
   try {
@@ -95,7 +109,7 @@ async function handleFile(
     return;
   }
 
-  handler.onBundle(parsed as VerificationBundle);
+  handler.onBundle(parsed as VerificationBundle, isLatest);
 }
 
 function formatBytes(n: number): string {
